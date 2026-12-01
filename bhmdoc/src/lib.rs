@@ -114,6 +114,7 @@
 
 pub mod device;
 pub mod error;
+pub mod identifier_list;
 pub mod issuer;
 pub mod models;
 mod utils;
