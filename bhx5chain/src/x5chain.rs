@@ -22,7 +22,7 @@ use openssl::{
     x509::{
         store::{X509Store, X509StoreBuilder},
         verify::X509VerifyFlags,
-        X509StoreContext, X509VerifyResult, X509,
+        X509Ref, X509StoreContext, X509StoreContextRef, X509VerifyResult, X509,
     },
 };
 
@@ -173,38 +173,58 @@ impl X5Chain {
     /// The root certificate **MUST BE** found in `trust`, including when the chain consists of a
     /// single self-signed certificate.
     pub fn verify_against_trusted_roots(&self, trust: &X509Trust) -> Result<()> {
-        // It is "ugly" that we need to clone here, but if intermediates are kept as a Stack instead
-        // of Vec, it messes up a lot of other things, such as Debug, Clone, PartialEq. It is hard
-        // to work with it in general.
+        self.verify_path(trust.0.iter().cloned(), X509VerifyFlags::empty(), |_| ())
+    }
+
+    /// Validate against trusted roots and return the leaf certificate's immediate issuer.
+    ///
+    /// A directly trusted self-signed leaf has no separate issuer and returns `None`.
+    pub fn verified_issuer(&self, trust: &X509Trust) -> Result<Option<X509>> {
+        self.verify_path(trust.0.iter().cloned(), X509VerifyFlags::empty(), |ctx| {
+            ctx.chain()
+                .and_then(|path| path.get(1))
+                .map(X509Ref::to_owned)
+        })
+    }
+
+    /// Validate a certificate chain up to the supplied trust point.
+    ///
+    /// The trust point may be an intermediate CA and must have been authorized by the caller.
+    pub fn verify_against_trust_point(&self, trust_point: &X509) -> Result<()> {
+        self.verify_path(
+            std::iter::once(trust_point.clone()),
+            X509VerifyFlags::PARTIAL_CHAIN,
+            |_| (),
+        )
+    }
+
+    fn verify_path<T>(
+        &self,
+        certificates: impl IntoIterator<Item = X509>,
+        flags: X509VerifyFlags,
+        on_success: impl FnOnce(&X509StoreContextRef) -> T,
+    ) -> Result<T> {
         let intermediates = chain_to_stack(self.intermediates.clone())?;
-
-        // It is "ugly" that we need to clone here, but if trust is kept as X509Store, instead of
-        // Vec, it messes up a lot of other things, such as Debug, Clone. It is hard to work with it
-        // as well.
-        let trust = certs_to_store(trust.0.clone())?;
-
-        // The `X509StoreContext` doesn't bother if chain has leaf certificate in chain or not. It
-        // uses chain as list of untrusted certificates that should help verify target certificate.
-        // For more details check https://docs.openssl.org/master/man3/X509_STORE_CTX_new/
+        let trust = certs_to_store(certificates, flags)?;
 
         let mut context = X509StoreContext::new().foreign_err(|| Error::X5Chain)?;
-        let is_valid = context
+        let verified = context
             .init(&trust, &self.leaf, &intermediates, |ctx| {
-                clean_up_after_openssl(|| ctx.verify_cert())
+                clean_up_after_openssl(|| ctx.verify_cert()).map(|valid| {
+                    if valid {
+                        Ok(on_success(ctx))
+                    } else {
+                        Err((ctx.error_depth(), ctx.error()))
+                    }
+                })
             })
             .foreign_err(|| Error::X5Chain)?;
 
-        if !is_valid {
-            return Err(bherror::Error::root(Error::X5Chain)
-                .ctx("Chain validation against trusted root certificates failed")
-                .ctx(format!(
-                    "OpenSSL error on depth {}: {}",
-                    context.error_depth(),
-                    context.error()
-                )));
-        };
-
-        Ok(())
+        verified.map_err(|(depth, error)| {
+            bherror::Error::root(Error::X5Chain)
+                .ctx("Chain validation against trusted certificates failed")
+                .ctx(format!("OpenSSL error on depth {depth}: {error}"))
+        })
     }
 
     /// Convert the chain into a list of DER encoded certificates.
@@ -313,10 +333,13 @@ fn chain_to_stack(chain: impl IntoIterator<Item = X509>) -> Result<Stack<X509>> 
 }
 
 /// Helper method for converting certificates to `X509Store`.
-fn certs_to_store(certificates: impl IntoIterator<Item = X509>) -> Result<X509Store> {
+fn certs_to_store(
+    certificates: impl IntoIterator<Item = X509>,
+    flags: X509VerifyFlags,
+) -> Result<X509Store> {
     let mut builder = X509StoreBuilder::new().foreign_err(|| Error::X5Chain)?;
     builder
-        .set_flags(X509VerifyFlags::X509_STRICT | X509VerifyFlags::CHECK_SS_SIGNATURE)
+        .set_flags(X509VerifyFlags::X509_STRICT | X509VerifyFlags::CHECK_SS_SIGNATURE | flags)
         .foreign_err(|| Error::X5Chain)?;
 
     for cert in certificates {

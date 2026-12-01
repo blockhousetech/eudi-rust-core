@@ -1,0 +1,129 @@
+// Copyright (C) 2020-2026  The Blockhouse Technology Limited (TBTL).
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+// or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Affero General Public
+// License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Retrieval and verification of mdoc identifier lists defined in ISO/IEC DIS 18013-5:2025.
+//!
+//! Use [`Verifier::verify_with_identifier_lists`][crate::Verifier::verify_with_identifier_lists]
+//! to check revocation after validating the presentation. Supply an [`IdentifierListClient`]
+//! or use [`HttpsIdentifierListClient`] with a URL policy for the issuers you accept.
+
+mod client;
+mod token;
+
+use bh_status_list::UriBuf;
+use ciborium::Value;
+use openssl::x509::X509;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::{MdocError, Result};
+
+pub use client::{HttpsIdentifierListClient, IdentifierListClient};
+
+/// HTTP media type and protected COSE type for identifier-list tokens.
+pub const IDENTIFIER_LIST_MEDIA_TYPE: &str = "application/identifierlist+cwt";
+
+/// The issuer-signed MSO reference to a credential's identifier list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifierListReference {
+    id: ByteString,
+    uri: UriBuf,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate: Option<ByteString>,
+}
+
+impl IdentifierListReference {
+    /// Returns the identifier used to look up this MSO in the list.
+    pub fn id(&self) -> &[u8] {
+        &self.id.0
+    }
+
+    /// Returns the URI signed by the mdoc issuer.
+    pub fn uri(&self) -> &UriBuf {
+        &self.uri
+    }
+
+    /// Returns the DER-encoded list trust point supplied in the MSO, if present.
+    pub fn certificate(&self) -> Option<&[u8]> {
+        self.certificate.as_ref().map(|cert| cert.0.as_slice())
+    }
+
+    pub(crate) fn trust_point(&self, issuer: Option<X509>) -> Result<X509> {
+        match self.certificate() {
+            Some(der) => token::parse_certificate(der),
+            None => issuer.ok_or_else(|| {
+                bherror::Error::root(MdocError::IdentifierList)
+                    .ctx("No issuing CA on the validated document signer path")
+            }),
+        }
+    }
+
+    pub(crate) async fn evaluate(
+        &self,
+        client: &impl IdentifierListClient,
+        trust_point: &X509,
+        current_time: u64,
+        audience: &str,
+    ) -> Result<IdentifierListStatus> {
+        let bytes = client.get(self.uri()).await?;
+        token::verify(&bytes, self, trust_point, current_time, audience)
+    }
+}
+
+/// Revocation status from an identifier-list check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdentifierListStatus {
+    /// A verified list contains the identifier.
+    Revoked,
+    /// The identifier is absent from the verified list.
+    NotRevoked,
+    /// The MSO has no identifier-list reference.
+    NoIdentifierList,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Value", into = "Value")]
+struct ByteString(Vec<u8>);
+
+impl TryFrom<Value> for ByteString {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> std::result::Result<Self, Self::Error> {
+        value
+            .into_bytes()
+            .map(Self)
+            .map_err(|_| "expected a CBOR byte string")
+    }
+}
+
+impl From<ByteString> for Value {
+    fn from(bytes: ByteString) -> Self {
+        Self::Bytes(bytes.0)
+    }
+}
+
+// An optional CDDL map entry can be absent, but its value must have the declared type.
+pub(crate) fn deserialize_present<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+mod tests;

@@ -26,8 +26,8 @@
 
 use std::collections::HashMap;
 
-use bh_jws_utils::{public_jwk_from_x5chain_leaf, JwkPublic, SignatureVerifier, SigningAlgorithm};
-use bh_status_list::StatusClaim;
+use bh_jws_utils::{public_jwk_from_x5chain_leaf, SignatureVerifier, SigningAlgorithm};
+use bh_status_list::{StatusClaim, UriBuf};
 use bherror::traits::{
     ErrorContext as _, ForeignBoxed as _, ForeignError as _, PropagateError as _,
 };
@@ -36,10 +36,12 @@ use coset::{
     iana::{EnumI64 as _, HeaderParameter},
     Algorithm, CborOrdering, CoseKey, Header, Label, RegisteredLabelWithPrivate,
 };
+use openssl::x509::X509;
 
 use super::response::{DigestID, IssuerNameSpaces, IssuerSignedItemBytes};
 use crate::{
     error::MdocError,
+    identifier_list::{deserialize_present, IdentifierListReference},
     models::{
         data_retrieval::common::{DataElementIdentifier, DocType, NameSpace},
         Bytes, BytesCbor, DateTime,
@@ -160,13 +162,22 @@ impl IssuerAuth {
         &self,
         trust: Option<&X509Trust>,
         get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
-    ) -> Result<()> {
+    ) -> Result<Option<X509>> {
         let alg = self
             .signing_algorithm()
             .ok_or_else(|| bherror::Error::root(MdocError::MissingSigningAlgorithm))
             .ctx(|| "issuer authentication")?;
 
-        let jwk = self.public_jwk(&alg, trust)?;
+        let chain = self.x5chain(None)?;
+        let issuer = match trust {
+            Some(trust) => chain
+                .verified_issuer(trust)
+                .with_err(|| MdocError::X5Chain)
+                .ctx(|| "x5chain not valid against trusted root certificates")?,
+            None => None,
+        };
+        let jwk = public_jwk_from_x5chain_leaf(&chain, &alg, Some(DEFAULT_ISSUER_KID))
+            .with_err(|| MdocError::InvalidPublicKey)?;
 
         let signature_verifier = get_signature_verifier(alg)
             .ok_or_else(|| bherror::Error::root(MdocError::MissingSignatureVerifier(alg)))?;
@@ -183,7 +194,8 @@ impl IssuerAuth {
             };
 
             Ok(())
-        })
+        })?;
+        Ok(issuer)
     }
 
     /// Validates the claims of the underlying [`MobileSecurityObject`].
@@ -218,26 +230,31 @@ impl IssuerAuth {
             .validate_device(current_time, doc_type, name_spaces)
     }
 
-    /// Extract the Issuer's public key in the JWK format.
-    ///
-    /// If [`X509Trust`] is provided, the Issuer's authenticity is verified as
-    /// well.
-    ///
-    /// Currently, only `ECDSA` keys are supported.
-    fn public_jwk(&self, alg: &SigningAlgorithm, trust: Option<&X509Trust>) -> Result<JwkPublic> {
-        let x5chain = self.x5chain(trust)?;
-
-        public_jwk_from_x5chain_leaf(&x5chain, alg, Some(DEFAULT_ISSUER_KID))
-            .with_err(|| MdocError::InvalidPublicKey)
-    }
-
     /// Get the pointer to the credential's status.
     ///
     /// For more information, take a look at the [Token Status List (TSL)][1].
     ///
     /// [1]: <https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-15.html>
     pub fn status(&self) -> Result<Option<StatusClaim>> {
-        Ok(self.mso()?.status)
+        Ok(self
+            .mso()?
+            .status
+            .and_then(|status| status.status_list)
+            .map(|reference| StatusClaim::new(reference.uri, reference.idx)))
+    }
+
+    /// Gets the MSO's identifier-list reference, if present.
+    pub fn identifier_list(&self) -> Result<Option<IdentifierListReference>> {
+        self.mso()?
+            .status
+            .and_then(|status| status.identifier_list)
+            .map(|reference| {
+                reference
+                    .deserialized()
+                    .foreign_err(|| MdocError::IdentifierList)
+                    .ctx(|| "Invalid identifier-list reference in the MSO")
+            })
+            .transpose()
     }
 
     /// Return the [`MobileSecurityObject`] from the payload of the underlying
@@ -402,7 +419,24 @@ pub struct MobileSecurityObject {
     ///
     /// [1]: <https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-15.html>
     #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<StatusClaim>,
+    status: Option<MsoStatus>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct MsoStatus {
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_list: Option<StatusListReference>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    // Validate this extension only when the caller uses the identifier-list mechanism.
+    identifier_list: Option<ciborium::Value>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct StatusListReference {
+    idx: u64,
+    uri: UriBuf,
 }
 
 impl MobileSecurityObject {
@@ -450,7 +484,13 @@ impl MobileSecurityObject {
             },
             doc_type,
             validity_info,
-            status,
+            status: status.map(|claim| MsoStatus {
+                status_list: Some(StatusListReference {
+                    idx: claim.idx(),
+                    uri: claim.uri().clone(),
+                }),
+                identifier_list: None,
+            }),
         })
     }
 
