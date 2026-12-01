@@ -13,3 +13,6 @@ members = [
 [profile.ci]
 inherits = "dev"
 debug = false
+
+[patch.crates-io]
+bhx5chain = { path = "bhx5chain" }

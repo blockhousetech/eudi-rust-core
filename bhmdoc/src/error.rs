@@ -94,6 +94,12 @@ pub enum MdocError {
     /// Error when we expect an `x5chain` but it is missing or invalid.
     #[strum(to_string = "Missing or invalid X5Chain")]
     X5Chain,
+    /// An identifier list could not be retrieved.
+    #[strum(to_string = "Failed to fetch identifier list")]
+    IdentifierListFetch,
+    /// An identifier list or its signer could not be validated.
+    #[strum(to_string = "Invalid identifier list")]
+    IdentifierList,
     /// Error when we fail to parse an issued `mDoc` Credential.
     #[strum(to_string = "Unable to parse issued credential")]
     IssuerSignedParse,
