@@ -63,6 +63,31 @@ This library provides functionality for working with status list data structures
 as defined in the [IETF Token Status List
 specification](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03)
 
+## Using an Unreleased Revision
+
+To use an unreleased crate, set `git` to this repository's URL and `rev` to the full SHA of a tested commit in your `Cargo.toml`.
+If your project uses multiple crates from this repository, pin them to the same commit.
+
+```toml
+[dependencies]
+bhmdoc = { git = "https://github.com/blockhousetech/eudi-rust-core.git", rev = "<full commit SHA>" }
+```
+
+Dependencies between crates in this repository declare both a sibling `path` and a semver `version` requirement.
+Cargo uses the sibling from the same checkout and checks its version against the requirement.
+Published packages use the version requirement to resolve the dependency from [crates.io](https://crates.io/).
+For more details, see [The Cargo Book]'s section on multiple dependency locations.
+
+[The Cargo Book]: https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#multiple-locations
+
+## Publishing to [crates.io](https://crates.io/)
+
+Batch changes in each crate's changelog and run the [Release workflow] when that crate is ready to publish.
+If a change uses functionality introduced by a newer sibling version, raise the dependency's minimum version and publish that sibling first.
+Run the workflow with its dry-run option to verify the package against the registry before publishing.
+
+[Release workflow]: .github/workflows/release.yaml
+
 ## License
 
 <sup>

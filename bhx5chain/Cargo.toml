@@ -11,7 +11,7 @@ readme = "README.md"
 repository = "https://github.com/blockhousetech/eudi-rust-core"
 
 [dependencies]
-bherror = "0.1"
+bherror = { path = "../bherror", version = "0.1" }
 iref = "3.2"
 openssl = "0.10"
 rand = "0.9"
