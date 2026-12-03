@@ -27,13 +27,13 @@ use iref::Uri;
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 
 use crate::{
-    status_list::EncodedStatusList,
     token,
     utils::{
         claims::{validate_claims, validate_numeric_dates},
+        decode_and_decompress,
         jwt::{parse_jwt_token_unverified, sign_jwt_token},
     },
-    Error, Result, StatusList, UriBuf,
+    Error, Result, StatusBits, StatusList, UriBuf,
 };
 
 const STATUS_LIST_TOKEN_TYP: &str = "statuslist+jwt";
@@ -92,7 +92,13 @@ impl<'a> JwtStatusListToken<'a> {
             claims.audience_present,
         )?;
         validate_numeric_dates(current_time, claims.iat, claims.exp, claims.nbf)?;
-        claims.status_list.decode()
+        let EncodedStatusList {
+            bits,
+            lst,
+            aggregation_uri,
+        } = claims.status_list;
+        let lst = decode_and_decompress(lst)?;
+        Ok(StatusList::from_bytes(bits, lst, aggregation_uri))
     }
 }
 
@@ -307,6 +313,14 @@ struct JwtClaims {
     status_list: EncodedStatusList,
 }
 
+/// JWT list fields with `lst` kept as Base64url text until signature verification.
+#[derive(Deserialize)]
+struct EncodedStatusList {
+    bits: StatusBits,
+    lst: String,
+    aggregation_uri: Option<UriBuf>,
+}
+
 fn optional_claim<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -331,7 +345,7 @@ mod tests {
     use bhx5chain::JwtX5Chain;
 
     use super::*;
-    use crate::{JwtError, StatusBits, StatusClaim, StatusListInternal, StatusListResponse};
+    use crate::{JwtError, StatusClaim, StatusListInternal, StatusListResponse};
 
     fn str_to_uri(s: &str) -> UriBuf {
         UriBuf::from_str(s).unwrap()

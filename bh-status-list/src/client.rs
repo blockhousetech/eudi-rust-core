@@ -21,9 +21,7 @@ use bh_jws_utils::{public_jwk_from_x5chain_leaf, JwkPublic, SignatureVerifier, S
 use bherror::{traits::PropagateError as _, BhError};
 use bhx5chain::X5Chain;
 
-use crate::{
-    cwt::CwtStatusListToken, status_list_token::JwtStatusListToken, Error, StatusClaim, UriBuf,
-};
+use crate::{cwt::CwtStatusListToken, jwt::JwtStatusListToken, Error, StatusClaim, UriBuf};
 
 /// The media type for a JWT Status List Token.
 pub const STATUS_LIST_JWT_MEDIA_TYPE: &str = "application/statuslist+jwt";

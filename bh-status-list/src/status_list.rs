@@ -129,24 +129,6 @@ pub struct StatusList {
     aggregation_uri: Option<UriBuf>,
 }
 
-/// JWT list fields retained in their encoded form until signature verification.
-#[derive(Deserialize)]
-pub(crate) struct EncodedStatusList {
-    bits: StatusBits,
-    lst: String,
-    aggregation_uri: Option<UriBuf>,
-}
-
-impl EncodedStatusList {
-    pub(crate) fn decode(self) -> Result<StatusList> {
-        Ok(StatusList {
-            bits: self.bits,
-            lst: decode_and_decompress(self.lst)?,
-            aggregation_uri: self.aggregation_uri,
-        })
-    }
-}
-
 fn serialize_lst<S: Serializer>(lst: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
     let lst_encoded =
         compress_and_encode(lst).map_err(|e| serde::ser::Error::custom(format!("{:?}", e)))?;
@@ -344,17 +326,27 @@ impl StatusListInternal {
 }
 
 impl StatusList {
+    /// Builds a list from its packed, uncompressed status bytes.
+    pub(crate) fn from_bytes(
+        bits: StatusBits,
+        lst: Vec<u8>,
+        aggregation_uri: Option<UriBuf>,
+    ) -> Self {
+        Self {
+            bits,
+            lst,
+            aggregation_uri,
+        }
+    }
+
     /// Builds a list from the ZLIB-compressed bytes carried directly in a CWT.
     pub(crate) fn from_compressed(
         bits: StatusBits,
         lst: impl AsRef<[u8]>,
         aggregation_uri: Option<UriBuf>,
     ) -> Result<Self> {
-        Ok(Self {
-            bits,
-            lst: decompress_deflate_zlib(lst).foreign_err(|| Error::Decompression)?,
-            aggregation_uri,
-        })
+        let lst = decompress_deflate_zlib(lst).foreign_err(|| Error::Decompression)?;
+        Ok(Self::from_bytes(bits, lst, aggregation_uri))
     }
 
     /// Resolves a credential's wire index and reports an out-of-bounds error.

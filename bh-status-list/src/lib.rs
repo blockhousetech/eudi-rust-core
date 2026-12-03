@@ -139,8 +139,8 @@
 pub mod client;
 mod cwt;
 mod error;
+mod jwt;
 mod status_list;
-mod status_list_token;
 mod utils;
 mod vc_claim;
 
@@ -151,8 +151,8 @@ pub use client::{
 };
 pub use error::{Error, Result};
 pub use iref::{InvalidUri, UriBuf};
+pub use jwt::{StatusListToken, StatusListTokenClaims, StatusListTokenHeader};
 pub use status_list::{StatusBits, StatusList, StatusListInternal};
-pub use status_list_token::{StatusListToken, StatusListTokenClaims, StatusListTokenHeader};
 pub use vc_claim::StatusClaim;
 
 /// Reexports the [`bh_jws_utils`] JWT signing state.
