@@ -10,7 +10,8 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ### Added
 
-- Verify JWT and signed CWT status lists through a shared API with caller-supplied signer authorization.
+- Verify JWT and signed CWT status lists through a shared API that passes a
+  `SignerCertificate` to the caller's signer authorization policy.
 - Accept untagged `COSE_Sign1` and CWT tag 61 wrapping tag 18 for compatibility with earlier publishers.
 
 ### Changed

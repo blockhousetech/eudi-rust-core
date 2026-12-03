@@ -29,13 +29,14 @@ let status = response.verify_with_certificate(
     reference,
     now,
     &Es256Verifier,
-    |chain, leaf_key, certificates| authorize_signer(chain, leaf_key, certificates),
+    |signer| authorize_signer(signer.chain, signer.leaf_key, signer.der_certificates),
 )?;
 ```
 
 The crate decodes JWT `x5c` or protected COSE `x5chain` and extracts the ES256
-leaf key. Before verifying the token signature, it passes the untrusted chain,
-leaf key, and original DER certificates in wire order to `authorize_signer`.
+leaf key. Before verifying the token signature, it passes a `SignerCertificate`
+containing the untrusted chain, leaf key, and original DER certificates in wire
+order to `authorize_signer`.
 The application establishes trust and decides whether that signer may sign
 this credential's list. If the application already has an authorized key,
 call `response.verify(reference, now, &Es256Verifier, &key)`.

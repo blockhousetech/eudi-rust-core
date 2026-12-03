@@ -47,6 +47,18 @@ pub enum StatusListResponse {
     Cwt(Vec<u8>),
 }
 
+/// Certificate information passed to the signer authorization callback.
+///
+/// The certificates are untrusted when the callback receives them.
+pub struct SignerCertificate<'a> {
+    /// The parsed certificate chain, which may omit a trailing self-signed root.
+    pub chain: &'a X5Chain,
+    /// The public key extracted from the leaf certificate.
+    pub leaf_key: &'a JwkPublic,
+    /// The DER certificates in the order they were presented in the token.
+    pub der_certificates: &'a [Vec<u8>],
+}
+
 impl StatusListResponse {
     /// Verifies either token format with an authorized key and returns the
     /// credential's raw status code.
@@ -76,10 +88,9 @@ impl StatusListResponse {
     ///
     /// The crate decodes JWT `x5c` or protected COSE `x5chain` and extracts
     /// the leaf's public key. Certificate key extraction currently supports ES256.
-    /// Before token signature verification, the callback receives the parsed
-    /// chain, leaf JWK, and original DER certificates in wire order. The
-    /// certificates are untrusted at this point. The callback must establish
-    /// trust and authorize the key for the credential's list.
+    /// Before token signature verification, the callback receives a
+    /// [`SignerCertificate`]. It must establish trust and authorize the leaf
+    /// key for the credential's list.
     ///
     /// After authorization, the same verification rules as [`Self::verify`]
     /// apply. A status code of zero denotes valid status.
@@ -88,7 +99,7 @@ impl StatusListResponse {
         reference: &StatusClaim,
         current_time: u64,
         verifier: &(impl SignatureVerifier + ?Sized),
-        authorize_signer: impl FnOnce(&X5Chain, &JwkPublic, &[Vec<u8>]) -> bherror::Result<(), E>,
+        authorize_signer: impl FnOnce(SignerCertificate<'_>) -> bherror::Result<(), E>,
     ) -> crate::Result<u8> {
         let token = ParsedStatusListToken::parse(self)?;
         let algorithm = token.algorithm();
@@ -104,7 +115,12 @@ impl StatusListResponse {
             X5Chain::from_raw_bytes(&certificates).with_err(|| Error::InvalidSignerCertificate)?;
         let key = public_jwk_from_x5chain_leaf(&chain, &algorithm, None)
             .with_err(|| Error::InvalidSignerCertificate)?;
-        authorize_signer(&chain, &key, &certificates).with_err(|| Error::UnauthorizedSigner)?;
+        authorize_signer(SignerCertificate {
+            chain: &chain,
+            leaf_key: &key,
+            der_certificates: &certificates,
+        })
+        .with_err(|| Error::UnauthorizedSigner)?;
         token.verify(reference, current_time, verifier, &key)
     }
 }

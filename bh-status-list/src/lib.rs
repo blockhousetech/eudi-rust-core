@@ -146,7 +146,8 @@ mod vc_claim;
 
 pub use bh_jws_utils::jwt::Error as JwtError;
 pub use client::{
-    StatusListClient, StatusListResponse, STATUS_LIST_CWT_MEDIA_TYPE, STATUS_LIST_JWT_MEDIA_TYPE,
+    SignerCertificate, StatusListClient, StatusListResponse, STATUS_LIST_CWT_MEDIA_TYPE,
+    STATUS_LIST_JWT_MEDIA_TYPE,
 };
 pub use error::{Error, Result};
 pub use iref::{InvalidUri, UriBuf};
