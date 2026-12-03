@@ -489,11 +489,11 @@ mod tests {
                 &reference,
                 100,
                 &Es256Verifier,
-                |parsed_chain, key, presented| -> Result<()> {
-                    assert_eq!(parsed_chain, &chain);
-                    assert_eq!(presented, certificates);
+                |certificate| -> Result<()> {
+                    assert_eq!(certificate.chain, &chain);
+                    assert_eq!(certificate.der_certificates, certificates);
                     assert_eq!(
-                        jwk_sha256_thumbprint_bytes(key.clone()).unwrap(),
+                        jwk_sha256_thumbprint_bytes(certificate.leaf_key.clone()).unwrap(),
                         fingerprint
                     );
                     Ok(())
@@ -509,7 +509,7 @@ mod tests {
         message.signature = signer.sign(&message.tbs_data(&[])).unwrap();
         let response = StatusListResponse::Cwt(message.to_tagged_vec().unwrap());
         let error = response
-            .verify_with_certificate(&reference, 100, &Es256Verifier, |_, _, _| -> Result<()> {
+            .verify_with_certificate(&reference, 100, &Es256Verifier, |_| -> Result<()> {
                 panic!("an unprotected certificate must not reach the policy")
             })
             .unwrap_err();

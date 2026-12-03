@@ -653,11 +653,11 @@ mod tests {
                 &reference,
                 100,
                 &Es256Verifier,
-                |parsed_chain, key, presented| -> Result<()> {
-                    assert_eq!(parsed_chain, &chain);
-                    assert_eq!(presented, chain.as_bytes().unwrap());
+                |certificate| -> Result<()> {
+                    assert_eq!(certificate.chain, &chain);
+                    assert_eq!(certificate.der_certificates, chain.as_bytes().unwrap());
                     assert_eq!(
-                        jwk_sha256_thumbprint_bytes(key.clone()).unwrap(),
+                        jwk_sha256_thumbprint_bytes(certificate.leaf_key.clone()).unwrap(),
                         fingerprint
                     );
                     Ok(())
@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(status, 1);
 
         let error = response
-            .verify_with_certificate(&reference, 100, &Es256Verifier, |_, _, _| -> Result<()> {
+            .verify_with_certificate(&reference, 100, &Es256Verifier, |_| -> Result<()> {
                 Err(bherror::Error::root(Error::InvalidSignerCertificate))
             })
             .unwrap_err();
