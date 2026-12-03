@@ -15,23 +15,21 @@
 
 use iref::Uri;
 
-use crate::{Error, Result, UriBuf};
+use crate::{Error, Result};
 
-pub(crate) fn validate_subject(sub: &UriBuf, expected: &Uri) -> Result<()> {
-    if sub.as_str() != expected.as_str() {
-        return Err(bherror::Error::root(Error::InvalidTokenSub(
-            expected.to_owned(),
-            sub.clone(),
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_optional_claims(
+pub(crate) fn validate_claims(
+    sub: &Uri,
+    expected_sub: &Uri,
     iss: Option<&str>,
     ttl: Option<u64>,
     audience_present: bool,
 ) -> Result<()> {
+    if sub.as_str() != expected_sub.as_str() {
+        return Err(bherror::Error::root(Error::InvalidTokenSub(
+            expected_sub.to_owned(),
+            sub.to_owned(),
+        )));
+    }
     if iss.is_some_and(|iss| iss.contains(':') && Uri::new(iss.as_bytes()).is_err()) {
         return Err(bherror::Error::root(Error::InvalidTokenClaims).ctx("invalid issuer"));
     }
@@ -58,13 +56,14 @@ pub(crate) fn validate_numeric_dates(
     {
         return Err(bherror::Error::root(Error::InvalidTokenClaims).ctx("invalid NumericDate"));
     }
-    if let Some(exp) = exp.filter(|&exp| exp <= current_time as f64) {
+    let now = current_time as f64;
+    if let Some(exp) = exp.filter(|&exp| exp <= now) {
         return Err(
             bherror::Error::root(Error::TokenExpired(current_time, exp as u64))
                 .ctx(format!("NumericDate exp={exp}")),
         );
     }
-    if nbf.is_some_and(|nbf| nbf > current_time as f64) {
+    if nbf.is_some_and(|nbf| nbf > now) {
         return Err(bherror::Error::root(Error::TokenNotYetValid));
     }
     Ok(())

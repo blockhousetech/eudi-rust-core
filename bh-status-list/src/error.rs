@@ -78,10 +78,6 @@ pub enum Error {
     #[strum(to_string = "Status List Token is not yet valid")]
     TokenNotYetValid,
 
-    /// Error when the token `iss` value is invalid.
-    #[strum(to_string = "The `iss` value ({1}) MUST be the same as in the issued VC ({0})")]
-    InvalidTokenIss(UriBuf, UriBuf),
-
     /// Error when the token `sub` value is invalid.
     #[strum(to_string = "The `sub` value ({1}) MUST be the same as `uri` in the issued VC ({0})")]
     InvalidTokenSub(UriBuf, UriBuf),

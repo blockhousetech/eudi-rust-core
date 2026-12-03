@@ -11,12 +11,20 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 ### Added
 
 - Verify JWT and signed CWT status lists through a shared API with caller-supplied signer authorization.
-- Accept draft `-14` CWT envelopes for compatibility with earlier publishers.
+- Accept untagged `COSE_Sign1` and CWT tag 61 wrapping tag 18 for compatibility with earlier publishers.
 
 ### Changed
 
 - Authenticate tokens before decompressing their status lists.
 - Validate expiration and not-before claims and reject out-of-bounds status references.
+
+### Removed
+
+- Remove issuer-bound JWT verification through `StatusListToken::verify` and
+  `StatusClaim::evaluate`, along with the `token::Verified` re-export and
+  `Error::InvalidTokenIss`. Use `StatusListResponse::verify` or
+  `StatusListResponse::verify_with_certificate` to verify a JWT or CWT and read
+  the referenced status.
 
 ## [0.3.0] - 2026-04-14
 

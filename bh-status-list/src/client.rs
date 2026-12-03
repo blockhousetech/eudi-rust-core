@@ -36,7 +36,12 @@ pub const STATUS_LIST_CWT_MEDIA_TYPE: &str = "application/statuslist+cwt";
 pub enum StatusListResponse {
     /// JWT Status List Token in JWS compact serialization.
     Jwt(String),
-    /// CWT Status List Token as binary `COSE_Sign1`.
+    /// Signed CWT Status List Token as binary `COSE_Sign1`.
+    ///
+    /// Accepts tag 18, untagged `COSE_Sign1`, and tag 61 wrapping tag 18.
+    /// For signed tokens, [draft -21] specifies tag 18 without an outer tag.
+    ///
+    /// [draft -21]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.2
     Cwt(Vec<u8>),
 }
 
@@ -51,6 +56,9 @@ impl StatusListResponse {
     /// The signature and applicable claims are checked before the list is
     /// decompressed. The issuer claim is optional. Tokens carrying an audience
     /// claim are rejected because this API has no expected audience.
+    /// The verifier checks `exp` and `nbf` when present. It requires a numeric
+    /// `iat` and a positive integer for any `ttl` claim. The application handles
+    /// freshness and caching.
     pub fn verify(
         &self,
         reference: &StatusClaim,
@@ -66,9 +74,10 @@ impl StatusListResponse {
     ///
     /// The crate decodes JWT `x5c` or protected COSE `x5chain` and extracts
     /// the leaf's public key. Certificate key extraction currently supports ES256.
-    /// The callback must authorize that key for the credential's list. It
-    /// receives the parsed chain, leaf JWK, and original DER certificates in
-    /// wire order so it can also apply policy to the chain as presented.
+    /// Before token signature verification, the callback receives the parsed
+    /// chain, leaf JWK, and original DER certificates in wire order. The
+    /// certificates are untrusted at this point. The callback must establish
+    /// trust and authorize the key for the credential's list.
     ///
     /// After authorization, the same verification rules as [`Self::verify`]
     /// apply. A status code of zero denotes valid status.

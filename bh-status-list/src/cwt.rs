@@ -15,13 +15,10 @@
 
 //! Signed CWT Status List Tokens.
 //!
-//! The CWT envelope and claims follow [Token Status List draft -21 §5.2][1].
-//! The payload contains the compressed CBOR list from [§4.3][2]. Verification
-//! follows [§8.3][3] and returns the decoded list for index lookup.
+//! The payload contains the status list CBOR map from [Token Status List
+//! draft -21 §4.3][1], with a ZLIB-compressed `lst` byte string.
 //!
-//! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.2
-//! [2]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.3
-//! [3]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-8.3
+//! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.3
 
 use std::collections::BTreeMap;
 
@@ -36,7 +33,7 @@ use coset::{
 use iref::Uri;
 
 use crate::{
-    utils::claims::{validate_numeric_dates, validate_optional_claims, validate_subject},
+    utils::claims::{validate_claims, validate_numeric_dates},
     Error, Result, StatusBits, StatusList, UriBuf, STATUS_LIST_CWT_MEDIA_TYPE,
 };
 
@@ -57,10 +54,11 @@ pub(crate) struct CwtStatusListToken {
 impl CwtStatusListToken {
     /// Parses a `COSE_Sign1` and checks its protected header.
     ///
-    /// Accepts tag 18 as specified in [draft -21][1], the untagged form
-    /// illustrated in [draft -14][2], and the optional outer CWT tag 61
-    /// from [RFC 8392][3] when it wraps tag 18. Draft -14 follows RFC 8392
-    /// for the envelope. All forms use the same signature and claim checks.
+    /// [Draft -21][1] requires tag 18 for signed status lists and forbids
+    /// outer tag 61. For compatibility, this parser also accepts the
+    /// untagged `COSE_Sign1` shown in [draft -14][2] and the [RFC 8392][3]
+    /// form with tag 61 wrapping tag 18. All three forms use the same
+    /// signature and claim checks.
     ///
     /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.2
     /// [2]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-14#section-5.2
@@ -80,12 +78,12 @@ impl CwtStatusListToken {
         self.algorithm
     }
 
-    /// Returns the signed COSE `x5chain` certificate bytes in wire order.
+    /// Returns the unverified `x5chain` certificate bytes in wire order.
     ///
     /// [RFC 9360 §2][1] encodes a single certificate as a byte string and a
-    /// chain as an array of byte strings with the leaf first. The protected
-    /// header binds these bytes to the signature. The caller authorizes the
-    /// chain separately.
+    /// chain as an array of byte strings with the leaf first. This method
+    /// reads the protected header, which subsequent signature verification
+    /// authenticates. The caller authorizes the chain separately.
     ///
     /// [1]: https://www.rfc-editor.org/rfc/rfc9360.html#section-2
     pub(crate) fn certificates(&self) -> Result<Vec<Vec<u8>>> {
@@ -178,8 +176,8 @@ fn parse_cose_sign1(token: &[u8]) -> Result<CoseSign1> {
 }
 
 fn validate_headers(protected: &Header, unprotected: &Header) -> Result<()> {
-    // RFC 9596 §2 defines protected typ (label 16). Token Status List §5.2
-    // allows either the media type string or its registered CoAP ID.
+    // RFC 9596 §2 defines typ (label 16). Token Status List §5.2 requires it in
+    // the protected header as either the media type string or its CoAP ID.
     // https://www.rfc-editor.org/rfc/rfc9596.html#section-2
     let valid_type = match header_value(protected, &TYPE_HEADER) {
         Some(Value::Text(typ)) => typ == STATUS_LIST_CWT_MEDIA_TYPE,
@@ -247,8 +245,8 @@ fn header_map(header: &Header) -> Result<BTreeMap<Label, Value>> {
     cbor_map(value)
 }
 
-/// Checks the authenticated payload against [draft -21 §5.2][1] and the
-/// registered CWT claim types in [RFC 8392 §3.1][2].
+/// Checks the supported claims in the authenticated payload and decodes the
+/// status list according to [draft -21 §5.2][1] and [RFC 8392 §3.1][2].
 ///
 /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.2
 /// [2]: https://www.rfc-editor.org/rfc/rfc8392.html#section-3.1
@@ -277,8 +275,9 @@ fn verify_claims(payload: &[u8], current_time: u64, expected_sub: &Uri) -> Resul
         return Err(invalid_claim("cti must be a byte string"));
     }
     let ttl = claims.remove(&TTL_CLAIM).map(unsigned).transpose()?;
-    validate_subject(&sub, expected_sub)?;
-    validate_optional_claims(
+    validate_claims(
+        &sub,
+        expected_sub,
         iss.as_deref(),
         ttl,
         claims.contains_key(&claim_label(CwtClaimName::Aud)),
@@ -314,8 +313,8 @@ fn cbor_map(value: Value) -> Result<BTreeMap<Label, Value>> {
         .map_err(|_| invalid_claim("expected a CBOR map"))?;
     let mut map = BTreeMap::new();
     // Value preserves duplicate entries. Reject them before lookup because
-    // RFC 8949 §5.3.1 treats duplicate keys as a CBOR validity error.
-    // https://www.rfc-editor.org/rfc/rfc8949.html#section-5.3.1
+    // RFC 8949 §3.1 treats duplicate keys as a CBOR validity error.
+    // https://www.rfc-editor.org/rfc/rfc8949.html#section-3.1
     for (label, value) in entries {
         let label = Label::from_cbor_value(label).foreign_err(|| Error::InvalidTokenClaims)?;
         if map.insert(label, value).is_some() {
