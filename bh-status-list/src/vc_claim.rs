@@ -13,25 +13,20 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use bh_jws_utils::{JwkPublic, SignatureVerifier};
 use bherror::{traits::PropagateError as _, BhError};
-use iref::Uri;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Error, Result, StatusListClient, StatusListResponse, StatusListToken, StatusListTokenClaims,
-    UriBuf,
-};
+use crate::{Error, Result, StatusListClient, StatusListResponse, UriBuf};
 
 /// The contents of the `status` claim contained in the Verifiable Credential.
 ///
-/// The `status` claim consists of the URI (`uri`) where a Status List can be
-/// fetched and the index (`idx`) of a current Verifiable Credential within that
-/// Status List.
+/// The `status_list` member of the `status` claim contains a URI (`uri`) for
+/// fetching the Status List Token and the credential's index (`idx`) in the
+/// list.
 ///
 /// More can be read [here][1].
 ///
-/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-6
+/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-6.2
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusClaim {
     /// Contents of the `status` claim.
@@ -49,11 +44,8 @@ struct StatusListPointer {
     /// List pointed to by the `uri` parameter.
     idx: u64,
 
-    /// The URI pointing to the Status List or Status List Token that contain
-    /// the status of a current Verifiable Credential.
-    ///
-    /// If it points to a Status List Token, it **MUST** be equal to the `sub`
-    /// claim of the Status List Token.
+    /// The URI for fetching the Status List Token. It must exactly match the
+    /// token's `sub` claim.
     uri: UriBuf,
 }
 
@@ -70,7 +62,7 @@ impl StatusClaim {
         self.status_list.idx
     }
 
-    /// Gets the URI pointing to the Status List
+    /// Gets the URI for fetching the Status List Token.
     pub fn uri(&self) -> &UriBuf {
         &self.status_list.uri
     }
@@ -87,39 +79,5 @@ impl StatusClaim {
             .get_status(self.uri())
             .await
             .with_err(|| Error::UnsuccessfulStatusFetch(self.uri().clone()))
-    }
-
-    /// Fetches and verifies an issuer-bound JWT Status List Token.
-    ///
-    /// Supply the authorized signing key before fetching. The JWT must name
-    /// `iss` as its issuer. Returns the verified JWT claims and the raw
-    /// credential status, in that order.
-    ///
-    /// To verify either format with a caller-provided signer policy, use
-    /// [`StatusListResponse::verify_with_certificate`] on the fetched token.
-    pub async fn evaluate<C, E>(
-        &self,
-        client: &C,
-        verifier: &(dyn SignatureVerifier + Sync),
-        public_key: &JwkPublic,
-        current_time: u64,
-        iss: &Uri,
-    ) -> Result<(StatusListTokenClaims, u8)>
-    where
-        E: BhError,
-        C: StatusListClient<Err = bherror::Error<E>>,
-    {
-        let StatusListResponse::Jwt(token) = self.fetch(client).await? else {
-            return Err(bherror::Error::root(Error::TokenParsingFailed)
-                .ctx("expected an issuer-bound JWT Status List Token"));
-        };
-        let verified =
-            StatusListToken::verify(&token, verifier, public_key, current_time, iss, self.uri())?;
-
-        let (_, claims) = verified.into();
-
-        let status = claims.status_list.status_at(self.idx())?;
-
-        Ok((claims, status))
     }
 }

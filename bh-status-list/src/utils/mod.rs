@@ -17,7 +17,7 @@ pub(crate) mod claims;
 
 use std::io::{Read as _, Write as _};
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, DecodeError, Engine as _};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bherror::traits::ForeignError as _;
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 
@@ -29,27 +29,23 @@ use crate::{Error, Result, StatusBits};
 /// As **RECOMMENDED** in [the specification][1], the highest possible
 /// compression level is used.
 ///
-/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#section-4-2.3.1
+/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.1
 pub(crate) fn compress_and_encode(payload: impl AsRef<[u8]>) -> Result<String> {
     let compressed = compress_deflate_zlib(payload).foreign_err(|| Error::Compression)?;
-    Ok(base64_url_encode(compressed))
+    Ok(URL_SAFE_NO_PAD.encode(compressed))
 }
 
 /// Decodes the `base64url`-encoded `payload` and decompresses the result using
 /// `DEFLATE` with the `ZLIB` data format.
 pub(crate) fn decode_and_decompress(payload: impl AsRef<[u8]>) -> Result<Vec<u8>> {
-    let decoded = base64_url_decode(payload).foreign_err(|| Error::Decompression)?;
-    decompress_deflate_zlib(decoded).foreign_err(|| Error::Decompression)
+    decompress_deflate_zlib(decode_base64url(payload)?)
 }
 
-/// Returns the `base64url`-encoded `String` of the given `payload`.
-fn base64_url_encode(payload: impl AsRef<[u8]>) -> String {
-    URL_SAFE_NO_PAD.encode(payload)
-}
-
-/// Decodes the `base64url`-encoded `String`.
-fn base64_url_decode(payload: impl AsRef<[u8]>) -> std::result::Result<Vec<u8>, DecodeError> {
-    URL_SAFE_NO_PAD.decode(payload)
+/// Decodes a `base64url`-encoded compressed list.
+pub(crate) fn decode_base64url(payload: impl AsRef<[u8]>) -> Result<Vec<u8>> {
+    URL_SAFE_NO_PAD
+        .decode(payload)
+        .foreign_err(|| Error::Decompression)
 }
 
 /// Compresses the given `payload` using `DEFLATE` with the `ZLIB` data format.
@@ -63,10 +59,11 @@ fn compress_deflate_zlib(payload: impl AsRef<[u8]>) -> std::io::Result<Vec<u8>> 
 
 /// Decompresses the given `payload` that was compressed using `DEFLATE` with
 /// the `ZLIB` data format.
-pub(crate) fn decompress_deflate_zlib(payload: impl AsRef<[u8]>) -> std::io::Result<Vec<u8>> {
+pub(crate) fn decompress_deflate_zlib(payload: impl AsRef<[u8]>) -> Result<Vec<u8>> {
     let mut d = ZlibDecoder::new(payload.as_ref());
     let mut decompressed = Vec::new();
-    d.read_to_end(&mut decompressed)?;
+    d.read_to_end(&mut decompressed)
+        .foreign_err(|| Error::Decompression)?;
     Ok(decompressed)
 }
 
@@ -112,7 +109,7 @@ pub(crate) mod tests {
 
     /// Taken from [this example][1].
     ///
-    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#section-4.1-3
+    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.2
     #[test]
     fn test_compress_encode1() {
         let payload = [0xb9u8, 0xa3];
@@ -125,7 +122,7 @@ pub(crate) mod tests {
 
     /// Taken from [this example][1].
     ///
-    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#section-10.1-6
+    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.2
     #[test]
     fn test_compress_encode2() {
         let payload = [0xc9u8, 0x44, 0xf9];
@@ -138,7 +135,7 @@ pub(crate) mod tests {
 
     /// Taken from [this example][1].
     ///
-    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#section-4.1-3
+    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.2
     #[test]
     fn test_decode_decompress1() {
         let encoded = "eNrbuRgAAhcBXQ";
@@ -151,7 +148,7 @@ pub(crate) mod tests {
 
     /// Taken from [this example][1].
     ///
-    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#section-10.1-6
+    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.2
     #[test]
     fn test_decode_decompress2() {
         let encoded = "eNo76fITAAPfAgc";
@@ -164,17 +161,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_round_empty_payload() {
-        let payload: [u8; 0] = [];
-
-        let compressed = compress_deflate_zlib(payload).unwrap();
-
-        let encoded = base64_url_encode(&compressed);
-
-        let decoded = base64_url_decode(encoded).unwrap();
-
-        let decompressed = decompress_deflate_zlib(&decoded).unwrap();
-
-        assert_eq!(decoded, compressed);
-        assert_eq!(decompressed, payload);
+        let encoded = compress_and_encode([]).unwrap();
+        assert!(decode_and_decompress(encoded).unwrap().is_empty());
     }
 }

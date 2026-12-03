@@ -61,7 +61,7 @@ framework of choice.
 
 This library provides functionality for working with status list data structures
 as defined in the [IETF Token Status List
-specification](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03)
+draft](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21).
 
 ## License
 
