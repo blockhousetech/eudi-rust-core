@@ -10,7 +10,8 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ### Added
 
-- Verify signed CWT Status List Tokens and provide a shared parse-and-verify API for JWT and CWT.
+- Verify JWT and signed CWT status lists through a shared API with caller-supplied signer authorization.
+- Accept draft `-14` CWT envelopes for compatibility with earlier publishers.
 
 ### Changed
 

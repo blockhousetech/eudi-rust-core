@@ -13,21 +13,80 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+//! JWT Status List Token issuance and verification.
+//!
+//! The wire format is defined in [Token Status List draft -21 §5.1][1].
+//!
+//! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.1
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bh_jws_utils::{jwt, JwkPublic, JwtSigner, JwtVerifier, SignatureVerifier, SigningAlgorithm};
-use bherror::traits::ForeignError as _;
+use bherror::traits::{ForeignBoxed as _, ForeignError as _};
 use bhx5chain::JwtX5Chain;
 use iref::Uri;
-use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde::{
+    de::{DeserializeOwned, IgnoredAny},
+    Deserialize, Serialize,
+};
 
 use crate::{
     status_list::EncodedStatusList,
     token,
-    utils::jwt::{parse_jwt_token_unverified, sign_jwt_token, verify_jwt_token},
-    verified::{validate_numeric_dates, validate_optional_claims, validate_subject},
-    CwtStatusListToken, Error, Result, StatusList, StatusListResponse, UriBuf, VerifiedStatusList,
+    utils::claims::{validate_numeric_dates, validate_optional_claims, validate_subject},
+    Error, Result, StatusList, UriBuf,
 };
 
 const STATUS_LIST_TOKEN_TYP: &str = "statuslist+jwt";
+
+/// Parsed JWT Status List Token from a fetched response.
+pub(crate) struct JwtStatusListToken<'a>(
+    jwt::Token<StatusListTokenHeader, JwtClaims<f64>, jwt::token::Unverified<'a>>,
+);
+
+impl<'a> JwtStatusListToken<'a> {
+    /// Parses the compact JWT and checks its protected header.
+    pub(crate) fn parse(token: &'a str) -> Result<Self> {
+        let token = parse_jwt_token_unverified(token)?;
+        token.header().verify()?;
+        Ok(Self(token))
+    }
+
+    /// The signature algorithm advertised in the protected header.
+    pub(crate) fn algorithm(&self) -> SigningAlgorithm {
+        self.0.header().alg
+    }
+
+    /// Returns the signed JWT `x5c` certificate bytes in wire order.
+    pub(crate) fn certificates(&self) -> Result<Vec<Vec<u8>>> {
+        let chain = self.0.header().x5c.clone().ok_or_else(|| {
+            bherror::Error::root(Error::InvalidSignerCertificate).ctx("missing JWT x5c")
+        })?;
+        chain
+            .into_base64_ders()
+            .into_iter()
+            .map(|certificate| {
+                STANDARD
+                    .decode(certificate)
+                    .foreign_err(|| Error::InvalidSignerCertificate)
+            })
+            .collect()
+    }
+
+    /// Verifies the signature and claims against the expected Status List URI.
+    pub(crate) fn verify(
+        self,
+        verifier: &(impl SignatureVerifier + ?Sized),
+        public_key: &JwkPublic,
+        current_time: u64,
+        sub: &Uri,
+    ) -> Result<StatusList> {
+        let verified = verify_jwt_token(self.0, verifier, public_key)?;
+        let (_, claims) = verified.into();
+        claims.validate(sub)?;
+        validate_numeric_dates(current_time, claims.iat, claims.exp, claims.nbf)?;
+        claims.status_list.decode()
+    }
+}
 
 /// The cryptographically signed Status List in the JWT format.
 ///
@@ -377,99 +436,46 @@ impl<T> JwtClaims<T> {
     }
 }
 
-/// A parsed JWT or CWT Status List Token awaiting signature verification.
+/// Signs a Status List JWT Token.
 ///
-/// Use the header as a hint to resolve an authorized signing key. Then call
-/// [`Self::verify`] on the same token.
-pub struct UnverifiedStatusListToken<'a>(ParsedStatusListToken<'a>);
-
-enum ParsedStatusListToken<'a> {
-    Jwt(jwt::Token<StatusListTokenHeader, JwtClaims<f64>, jwt::token::Unverified<'a>>),
-    Cwt(CwtStatusListToken),
+/// # Errors
+///
+/// If the signing of the token fails, the [`Error::TokenSigningFailed`] is
+/// returned.
+fn sign_jwt_token(
+    header: &StatusListTokenHeader,
+    claims: &StatusListTokenClaims,
+    key: &impl JwtSigner,
+) -> Result<String> {
+    let signed: jwt::Token<_, _, token::Signed> = key
+        .sign_jwt(jwt::Token::new(header, claims))
+        .foreign_boxed_err(|| Error::TokenSigningFailed)?;
+    Ok(signed.into())
 }
 
-impl<'a> UnverifiedStatusListToken<'a> {
-    pub(crate) fn parse(response: &'a StatusListResponse) -> Result<Self> {
-        match response {
-            StatusListResponse::Jwt(token) => {
-                let token = parse_jwt_token_unverified(token)?;
-                token.header().verify()?;
-                Ok(Self(ParsedStatusListToken::Jwt(token)))
-            }
-            StatusListResponse::Cwt(token) => Ok(Self(ParsedStatusListToken::Cwt(
-                CwtStatusListToken::parse(token)?,
-            ))),
-        }
-    }
+/// Parses the given JWT `token` without verifying its signature.
+///
+/// # Errors
+/// The function returns [`Error::TokenParsingFailed`] if it is unable to parse
+/// the JWT token.
+fn parse_jwt_token_unverified<C: DeserializeOwned>(
+    token: &str,
+) -> Result<jwt::Token<StatusListTokenHeader, C, jwt::token::Unverified<'_>>> {
+    jwt::Token::parse_unverified(token).foreign_err(|| Error::TokenParsingFailed)
+}
 
-    /// Returns the signature algorithm advertised by the token.
-    pub fn algorithm(&self) -> SigningAlgorithm {
-        match &self.0 {
-            ParsedStatusListToken::Jwt(token) => token.header().alg,
-            ParsedStatusListToken::Cwt(token) => token.algorithm(),
-        }
-    }
-
-    /// Returns the key ID as bytes, using UTF-8 for JWT key IDs.
-    pub fn key_id(&self) -> Option<&[u8]> {
-        match &self.0 {
-            ParsedStatusListToken::Jwt(token) => token.header().kid.as_deref().map(str::as_bytes),
-            ParsedStatusListToken::Cwt(token) => token.key_id(),
-        }
-    }
-
-    /// Returns the JWT header when the response carries a JWT.
-    ///
-    /// The header exposes the optional `x5c` certificate chain.
-    pub fn jwt_header(&self) -> Option<&StatusListTokenHeader> {
-        match &self.0 {
-            ParsedStatusListToken::Jwt(token) => Some(token.header()),
-            ParsedStatusListToken::Cwt(_) => None,
-        }
-    }
-
-    /// Returns the parsed CWT when the response carries a CWT.
-    ///
-    /// Use [`CwtStatusListToken::x5chain`] to access any certificate bytes.
-    pub fn cwt_token(&self) -> Option<&CwtStatusListToken> {
-        match &self.0 {
-            ParsedStatusListToken::Jwt(_) => None,
-            ParsedStatusListToken::Cwt(token) => Some(token),
-        }
-    }
-
-    /// Verifies this token against the list URI from the verified credential.
-    ///
-    /// Supply an authorized key, a verifier for an allowed algorithm, and
-    /// the current Unix time in seconds. See [`StatusListResponse::verify`]
-    /// for the shared verification rules.
-    pub fn verify(
-        self,
-        verifier: &(impl SignatureVerifier + ?Sized),
-        public_key: &JwkPublic,
-        current_time: u64,
-        uri: &Uri,
-    ) -> Result<VerifiedStatusList> {
-        match self.0 {
-            ParsedStatusListToken::Jwt(token) => {
-                let verified = verify_jwt_token(token, verifier, public_key)?;
-                let (_, claims) = verified.into();
-                claims.validate(uri)?;
-                validate_numeric_dates(current_time, claims.iat, claims.exp, claims.nbf)?;
-                Ok(VerifiedStatusList {
-                    iss: claims.iss,
-                    sub: claims.sub,
-                    iat: claims.iat,
-                    exp: claims.exp,
-                    ttl: claims.ttl,
-                    status_list: claims.status_list.decode()?,
-                })
-            }
-            ParsedStatusListToken::Cwt(token) => {
-                token.verify(verifier, public_key, current_time, uri)
-            }
-        }
-    }
+/// Verifies the signature of a parsed JWT.
+///
+/// # Errors
+/// Returns [`Error::TokenSignatureVerificationFailed`] on signature failure.
+fn verify_jwt_token<C>(
+    token: jwt::Token<StatusListTokenHeader, C, jwt::token::Unverified<'_>>,
+    verifier: &(impl JwtVerifier + ?Sized),
+    public_key: &JwkPublic,
+) -> Result<jwt::Token<StatusListTokenHeader, C, token::Verified>> {
+    verifier
+        .verify_jwt_signature(token, public_key)
+        .foreign_boxed_err(|| Error::TokenSignatureVerificationFailed)
 }
 
 #[cfg(test)]
@@ -483,7 +489,7 @@ mod tests {
     use bhx5chain::JwtX5Chain;
 
     use super::*;
-    use crate::{JwtError, StatusBits, StatusListInternal};
+    use crate::{JwtError, StatusBits, StatusClaim, StatusListInternal, StatusListResponse};
 
     fn str_to_uri(s: &str) -> UriBuf {
         UriBuf::from_str(s).unwrap()
@@ -891,18 +897,73 @@ mod tests {
         };
         let jwt: jwt::Token<_, _, token::Signed> =
             signer.sign_jwt(jwt::Token::new(header, claims)).unwrap();
-        let response = crate::StatusListResponse::Jwt(jwt.into());
-        let token = response.parse().unwrap();
-        assert_eq!(token.algorithm(), Es256);
-        assert_eq!(token.key_id(), Some(b"test".as_slice()));
-        assert_eq!(token.jwt_header().unwrap().typ, STATUS_LIST_TOKEN_TYP);
-        assert!(token.cwt_token().is_none());
-        let verified = token.verify(&Es256Verifier, &key, 199, &sub).unwrap();
-        assert_eq!(verified.issuer(), None);
-        assert_eq!(verified.status_list().lst(), &[0xb9, 0xa3]);
+        let response = StatusListResponse::Jwt(jwt.into());
+        let reference = StatusClaim::new(sub, 1);
+        assert_eq!(
+            response
+                .verify(&reference, 199, &Es256Verifier, &key)
+                .unwrap(),
+            0
+        );
         let error = response
-            .verify(&Es256Verifier, &key, 200, &sub)
+            .verify(&reference, 200, &Es256Verifier, &key)
             .unwrap_err();
         assert!(matches!(error.error, Error::TokenExpired(200, 200)));
+    }
+
+    #[test]
+    fn verifies_jwt_with_signer_policy() {
+        use bh_jws_utils::{jwk_sha256_thumbprint_bytes, Es256Signer, Es256Verifier};
+        use bhx5chain::Builder;
+
+        let reference = StatusClaim::new(str_to_uri("https://example.com/statuslists/1"), 0);
+        let signer = Es256Signer::generate("test".into()).unwrap();
+        let chain = Builder::dummy()
+            .generate_x5chain(&signer.public_key_pem().unwrap(), None)
+            .unwrap();
+        let fingerprint = jwk_sha256_thumbprint_bytes(signer.public_jwk().unwrap()).unwrap();
+        let mut list = StatusListInternal::new(StatusBits::One, None);
+        list.push(1).unwrap();
+        let claims = StatusListTokenClaims::new(
+            str_to_uri("https://example.com/issuer"),
+            reference.uri().clone(),
+            100,
+            None,
+            None,
+            list.into(),
+        );
+        let token = StatusListToken::new(
+            claims,
+            None,
+            Some(JwtX5Chain::try_from(chain.clone()).unwrap()),
+            &signer,
+        )
+        .unwrap();
+        let response = StatusListResponse::Jwt(token.to_string());
+
+        let status = response
+            .verify_with_certificate(
+                &reference,
+                100,
+                &Es256Verifier,
+                |parsed_chain, key, presented| -> Result<()> {
+                    assert_eq!(parsed_chain, &chain);
+                    assert_eq!(presented, chain.as_bytes().unwrap());
+                    assert_eq!(
+                        jwk_sha256_thumbprint_bytes(key.clone()).unwrap(),
+                        fingerprint
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(status, 1);
+
+        let error = response
+            .verify_with_certificate(&reference, 100, &Es256Verifier, |_, _, _| -> Result<()> {
+                Err(bherror::Error::root(Error::InvalidSignerCertificate))
+            })
+            .unwrap_err();
+        assert!(matches!(error.error, Error::UnauthorizedSigner));
     }
 }

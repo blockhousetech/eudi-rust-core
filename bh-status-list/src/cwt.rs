@@ -13,6 +13,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+//! Signed CWT Status List Tokens.
+//!
+//! The CWT envelope and claims follow [Token Status List draft -21 §5.2][1].
+//! The payload contains the compressed CBOR list from [§4.3][2]. Verification
+//! follows [§8.3][3] and returns the decoded list for index lookup.
+//!
+//! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.2
+//! [2]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.3
+//! [3]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-8.3
+
 use std::collections::BTreeMap;
 
 use bh_jws_utils::{JwkPublic, SignatureVerifier, SigningAlgorithm};
@@ -26,106 +36,110 @@ use coset::{
 use iref::Uri;
 
 use crate::{
-    verified::{validate_numeric_dates, validate_optional_claims, validate_subject},
-    Error, Result, StatusBits, StatusList, UriBuf, VerifiedStatusList, STATUS_LIST_CWT_MEDIA_TYPE,
+    utils::claims::{validate_numeric_dates, validate_optional_claims, validate_subject},
+    Error, Result, StatusBits, StatusList, UriBuf, STATUS_LIST_CWT_MEDIA_TYPE,
 };
 
 const TYPE_HEADER: Label = Label::Int(16);
 const X5CHAIN_HEADER: Label = Label::Int(iana::HeaderParameter::X5Chain as i64);
+// https://www.iana.org/assignments/core-parameters/core-parameters.xhtml#content-formats
 const COAP_CONTENT_FORMAT: i128 = 279;
 const STATUS_LIST_CLAIM: Label = Label::Int(65533);
 const TTL_CLAIM: Label = Label::Int(65534);
+const CWT_TAG: u64 = 61;
 
-/// A parsed, unverified CWT Status List Token using tagged COSE_Sign1.
-///
-/// Header values can be used as hints to resolve a signing key. Verify with a
-/// public key authorized for the credential's Status List before using any claims.
-pub struct CwtStatusListToken {
+/// Parsed CWT Status List Token from a fetched response.
+pub(crate) struct CwtStatusListToken {
     message: CoseSign1,
     algorithm: SigningAlgorithm,
 }
 
 impl CwtStatusListToken {
-    /// Parses a tagged COSE_Sign1 and validates its protected type and algorithm.
+    /// Parses a `COSE_Sign1` and checks its protected header.
     ///
-    /// Use the parsed header for key resolution, then call [`Self::verify`]
-    /// on this value once the signing key is authorized.
-    pub fn parse(token: &[u8]) -> Result<Self> {
-        let message =
-            CoseSign1::from_tagged_slice(token).foreign_err(|| Error::TokenParsingFailed)?;
+    /// Accepts tag 18 as specified in [draft -21][1], the untagged form
+    /// illustrated in [draft -14][2], and the optional outer CWT tag 61
+    /// from [RFC 8392][3] when it wraps tag 18. Draft -14 follows RFC 8392
+    /// for the envelope. All forms use the same signature and claim checks.
+    ///
+    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.2
+    /// [2]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-14#section-5.2
+    /// [3]: https://www.rfc-editor.org/rfc/rfc8392.html#section-6
+    pub(crate) fn parse(token: &[u8]) -> Result<Self> {
+        let message = parse_cose_sign1(token)?;
         if message.payload.is_none() {
             return Err(bherror::Error::root(Error::TokenParsingFailed).ctx("missing CWT payload"));
         }
-        let protected = &message.protected.header;
-        let unprotected = &message.unprotected;
-        validate_headers(protected, unprotected)?;
-        let algorithm = match protected.alg {
-            Some(Algorithm::Assigned(iana::Algorithm::ES256)) => SigningAlgorithm::Es256,
-            Some(Algorithm::Assigned(iana::Algorithm::ES384)) => SigningAlgorithm::Es384,
-            Some(Algorithm::Assigned(iana::Algorithm::ES512)) => SigningAlgorithm::Es512,
-            Some(Algorithm::Assigned(iana::Algorithm::PS256)) => SigningAlgorithm::Ps256,
-            Some(Algorithm::Assigned(iana::Algorithm::PS384)) => SigningAlgorithm::Ps384,
-            Some(Algorithm::Assigned(iana::Algorithm::PS512)) => SigningAlgorithm::Ps512,
-            _ => return Err(invalid_header("missing or unsupported protected algorithm")),
-        };
-
+        validate_headers(&message.protected.header, &message.unprotected)?;
+        let algorithm = signing_algorithm(&message.protected.header)?;
         Ok(Self { message, algorithm })
     }
 
     /// The signature algorithm advertised in the protected header.
-    pub fn algorithm(&self) -> SigningAlgorithm {
+    pub(crate) fn algorithm(&self) -> SigningAlgorithm {
         self.algorithm
     }
 
-    /// The optional key identifier advertised by the token as bytes.
-    pub fn key_id(&self) -> Option<&[u8]> {
-        let id = &self.message.protected.header.key_id;
-        let id = if id.is_empty() {
-            &self.message.unprotected.key_id
-        } else {
-            id
-        };
-        (!id.is_empty()).then_some(id.as_slice())
-    }
-
-    /// Returns the optional COSE `x5chain` certificate bytes in wire order.
+    /// Returns the signed COSE `x5chain` certificate bytes in wire order.
     ///
-    /// The caller must establish chain trust and authorize the leaf for the
-    /// Status List. An unprotected chain is a key hint.
-    pub fn x5chain(&self) -> Result<Option<Vec<&[u8]>>> {
-        let value = header_value(&self.message.protected.header, &X5CHAIN_HEADER)
-            .or_else(|| header_value(&self.message.unprotected, &X5CHAIN_HEADER));
-        let Some(value) = value else {
-            return Ok(None);
-        };
-        let certs = match value {
-            Value::Bytes(cert) => vec![cert.as_slice()],
+    /// [RFC 9360 §2][1] encodes a single certificate as a byte string and a
+    /// chain as an array of byte strings with the leaf first. The protected
+    /// header binds these bytes to the signature. The caller authorizes the
+    /// chain separately.
+    ///
+    /// [1]: https://www.rfc-editor.org/rfc/rfc9360.html#section-2
+    pub(crate) fn certificates(&self) -> Result<Vec<Vec<u8>>> {
+        let value =
+            header_value(&self.message.protected.header, &X5CHAIN_HEADER).ok_or_else(|| {
+                bherror::Error::root(Error::InvalidSignerCertificate)
+                    .ctx("missing protected COSE x5chain")
+            })?;
+        match value {
+            Value::Bytes(cert) => Ok(vec![cert.clone()]),
             Value::Array(certs) if certs.len() > 1 => certs
                 .iter()
                 .map(|cert| {
-                    cert.as_bytes()
-                        .map(Vec::as_slice)
-                        .ok_or_else(|| invalid_header("x5chain must contain byte strings"))
+                    cert.as_bytes().cloned().ok_or_else(|| {
+                        bherror::Error::root(Error::InvalidSignerCertificate)
+                            .ctx("x5chain must contain byte strings")
+                    })
                 })
-                .collect::<Result<Vec<_>>>()?,
-            _ => return Err(invalid_header("invalid COSE x5chain")),
-        };
-        Ok(Some(certs))
+                .collect(),
+            _ => {
+                Err(bherror::Error::root(Error::InvalidSignerCertificate)
+                    .ctx("invalid COSE x5chain"))
+            }
+        }
     }
 
     /// Verifies the signature and claims against the expected Status List URI.
     ///
-    /// The caller supplies an authorized public key and a verifier for the
-    /// allowed algorithm. Pass Unix time in seconds and the URI from the
-    /// verified credential. The signature is checked before decoding the list
-    /// claims and decompressing the list.
-    pub fn verify(
-        &self,
+    /// `coset` builds the `Signature1` input from the original protected
+    /// header bytes and payload as defined in [RFC 9052 §4.4][1]. The token is
+    /// standalone, so the external authenticated data is empty.
+    ///
+    /// [1]: https://www.rfc-editor.org/rfc/rfc9052.html#section-4.4
+    pub(crate) fn verify(
+        self,
         verifier: &(impl SignatureVerifier + ?Sized),
         public_key: &JwkPublic,
         current_time: u64,
         sub: &Uri,
-    ) -> Result<VerifiedStatusList> {
+    ) -> Result<StatusList> {
+        self.verify_signature(verifier, public_key)?;
+        let payload = self
+            .message
+            .payload
+            .as_deref()
+            .ok_or_else(|| bherror::Error::root(Error::TokenParsingFailed))?;
+        verify_claims(payload, current_time, sub)
+    }
+
+    fn verify_signature(
+        &self,
+        verifier: &(impl SignatureVerifier + ?Sized),
+        public_key: &JwkPublic,
+    ) -> Result<()> {
         if verifier.algorithm() != self.algorithm {
             return Err(
                 bherror::Error::root(Error::TokenSignatureVerificationFailed)
@@ -143,17 +157,30 @@ impl CwtStatusListToken {
                     Error::TokenSignatureVerificationFailed,
                 ))
             }
-        })?;
-        let payload = self
-            .message
-            .payload
-            .as_deref()
-            .ok_or_else(|| bherror::Error::root(Error::TokenParsingFailed))?;
-        verify_claims(payload, current_time, sub)
+        })
     }
 }
 
+fn parse_cose_sign1(token: &[u8]) -> Result<CoseSign1> {
+    let envelope = Value::from_slice(token).foreign_err(|| Error::TokenParsingFailed)?;
+    let message = match envelope {
+        Value::Tag(CoseSign1::TAG, message) => *message,
+        Value::Tag(CWT_TAG, wrapped) => {
+            let Value::Tag(CoseSign1::TAG, message) = *wrapped else {
+                return Err(bherror::Error::root(Error::TokenParsingFailed)
+                    .ctx("CWT tag must wrap a tagged COSE_Sign1"));
+            };
+            *message
+        }
+        message => message,
+    };
+    CoseSign1::from_cbor_value(message).foreign_err(|| Error::TokenParsingFailed)
+}
+
 fn validate_headers(protected: &Header, unprotected: &Header) -> Result<()> {
+    // RFC 9596 §2 defines protected typ (label 16). Token Status List §5.2
+    // allows either the media type string or its registered CoAP ID.
+    // https://www.rfc-editor.org/rfc/rfc9596.html#section-2
     let valid_type = match header_value(protected, &TYPE_HEADER) {
         Some(Value::Text(typ)) => typ == STATUS_LIST_CWT_MEDIA_TYPE,
         Some(Value::Integer(typ)) => i128::from(*typ) == COAP_CONTENT_FORMAT,
@@ -163,6 +190,9 @@ fn validate_headers(protected: &Header, unprotected: &Header) -> Result<()> {
         return Err(invalid_header("expected a protected COSE Status List type"));
     }
 
+    // RFC 9052 §3.1 requires the verifier to understand and process each
+    // protected critical header. This verifier recognizes alg in that list.
+    // https://www.rfc-editor.org/rfc/rfc9052.html#section-3.1
     if !unprotected.crit.is_empty()
         || protected
             .crit
@@ -172,8 +202,9 @@ fn validate_headers(protected: &Header, unprotected: &Header) -> Result<()> {
         return Err(invalid_header("unsupported COSE critical header"));
     }
 
-    // Compare complete label sets, including registered headers represented
-    // as fields by coset and extension headers stored in Header::rest.
+    // RFC 9052 §3 calls for checking duplicate labels across header buckets.
+    // Include both the fields coset recognizes and the labels in Header::rest.
+    // https://www.rfc-editor.org/rfc/rfc9052.html#section-3
     let protected = header_map(protected)?;
     let unprotected = header_map(unprotected)?;
     if protected
@@ -183,6 +214,18 @@ fn validate_headers(protected: &Header, unprotected: &Header) -> Result<()> {
         return Err(invalid_header("COSE header occurs in both header buckets"));
     }
     Ok(())
+}
+
+fn signing_algorithm(protected: &Header) -> Result<SigningAlgorithm> {
+    match protected.alg {
+        Some(Algorithm::Assigned(iana::Algorithm::ES256)) => Ok(SigningAlgorithm::Es256),
+        Some(Algorithm::Assigned(iana::Algorithm::ES384)) => Ok(SigningAlgorithm::Es384),
+        Some(Algorithm::Assigned(iana::Algorithm::ES512)) => Ok(SigningAlgorithm::Es512),
+        Some(Algorithm::Assigned(iana::Algorithm::PS256)) => Ok(SigningAlgorithm::Ps256),
+        Some(Algorithm::Assigned(iana::Algorithm::PS384)) => Ok(SigningAlgorithm::Ps384),
+        Some(Algorithm::Assigned(iana::Algorithm::PS512)) => Ok(SigningAlgorithm::Ps512),
+        _ => Err(invalid_header("missing or unsupported protected algorithm")),
+    }
 }
 
 fn invalid_header(context: &'static str) -> bherror::Error<Error> {
@@ -204,11 +247,12 @@ fn header_map(header: &Header) -> Result<BTreeMap<Label, Value>> {
     cbor_map(value)
 }
 
-fn verify_claims(
-    payload: &[u8],
-    current_time: u64,
-    expected_sub: &Uri,
-) -> Result<VerifiedStatusList> {
+/// Checks the authenticated payload against [draft -21 §5.2][1] and the
+/// registered CWT claim types in [RFC 8392 §3.1][2].
+///
+/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.2
+/// [2]: https://www.rfc-editor.org/rfc/rfc8392.html#section-3.1
+fn verify_claims(payload: &[u8], current_time: u64, expected_sub: &Uri) -> Result<StatusList> {
     let mut claims =
         cbor_map(Value::from_slice(payload).foreign_err(|| Error::InvalidTokenClaims)?)?;
     let iss = claims
@@ -241,6 +285,9 @@ fn verify_claims(
     )?;
     validate_numeric_dates(current_time, iat, exp, nbf)?;
 
+    // Draft -21 §4.3 defines the CBOR map and carries the ZLIB-compressed lst
+    // directly as bytes.
+    // https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.3
     let mut list = cbor_map(required(claims.remove(&STATUS_LIST_CLAIM), "status_list")?)?;
     let bits = required(list.remove(&Label::Text("bits".into())), "bits").and_then(unsigned)?;
     let bits = u8::try_from(bits)
@@ -254,14 +301,7 @@ fn verify_claims(
         .remove(&Label::Text("aggregation_uri".into()))
         .map(uri)
         .transpose()?;
-    Ok(VerifiedStatusList {
-        iss,
-        sub,
-        iat,
-        exp,
-        ttl,
-        status_list: StatusList::from_compressed(bits, lst, aggregation_uri)?,
-    })
+    StatusList::from_compressed(bits, lst, aggregation_uri)
 }
 
 fn claim_label(name: CwtClaimName) -> Label {
@@ -273,6 +313,9 @@ fn cbor_map(value: Value) -> Result<BTreeMap<Label, Value>> {
         .into_map()
         .map_err(|_| invalid_claim("expected a CBOR map"))?;
     let mut map = BTreeMap::new();
+    // Value preserves duplicate entries. Reject them before lookup because
+    // RFC 8949 §5.3.1 treats duplicate keys as a CBOR validity error.
+    // https://www.rfc-editor.org/rfc/rfc8949.html#section-5.3.1
     for (label, value) in entries {
         let label = Label::from_cbor_value(label).foreign_err(|| Error::InvalidTokenClaims)?;
         if map.insert(label, value).is_some() {
@@ -321,7 +364,8 @@ fn numeric_date(value: Value) -> Result<f64> {
 
 #[cfg(test)]
 mod tests {
-    use bh_jws_utils::{Es256Signer, Es256Verifier, Signer as _};
+    use bh_jws_utils::{jwk_sha256_thumbprint_bytes, Es256Signer, Es256Verifier, Signer as _};
+    use bhx5chain::Builder;
     use coset::{CoseSign1Builder, HeaderBuilder};
 
     use super::*;
@@ -383,74 +427,129 @@ mod tests {
                 .to_tagged_vec()
                 .unwrap();
             let response = StatusListResponse::Cwt(encoded);
-            let parsed = response.parse().unwrap();
-            assert_eq!(parsed.algorithm(), SigningAlgorithm::Es256);
-            assert_eq!(parsed.key_id(), Some(b"12".as_slice()));
-            assert!(parsed.jwt_header().is_none());
-            assert!(parsed.cwt_token().is_some());
-
-            let verified = parsed.verify(&Es256Verifier, &key, 100, &uri).unwrap();
-            assert_eq!(verified.issuer(), None);
-            assert_eq!(verified.issued_at(), 100.25);
-            assert_eq!(verified.expires_at(), Some(200.0));
-            assert_eq!(verified.ttl(), Some(300));
-            assert_eq!(
-                verified.status(&StatusClaim::new(uri.clone(), 0)).unwrap(),
-                1
-            );
-            assert_eq!(
-                verified.status(&StatusClaim::new(uri.clone(), 1)).unwrap(),
-                0
-            );
-            let error = verified
-                .status(&StatusClaim::new(uri.clone(), 16))
-                .unwrap_err();
+            let verify = |index| {
+                response.verify(
+                    &StatusClaim::new(uri.clone(), index),
+                    100,
+                    &Es256Verifier,
+                    &key,
+                )
+            };
+            assert_eq!(verify(0).unwrap(), 1);
+            assert_eq!(verify(1).unwrap(), 0);
+            let error = verify(16).unwrap_err();
             assert!(matches!(error.error, Error::IndexOutOfBounds(16, 16)));
         }
     }
 
     #[test]
-    fn exposes_x5chain_bytes_in_wire_order() {
+    fn verifies_draft_14_cwt_envelopes() {
         let signer = Es256Signer::generate("12".into()).unwrap();
+        let key = signer.public_jwk().unwrap();
+        let reference = StatusClaim::new(URI.parse().unwrap(), 0);
+        let typ = Value::Text(STATUS_LIST_CWT_MEDIA_TYPE.into());
+        let signed = token(&signer, claims(), Some(typ), None);
+        let untagged = signed.clone().to_vec().unwrap();
+        let wrapped = Value::Tag(
+            CWT_TAG,
+            Box::new(Value::Tag(
+                CoseSign1::TAG,
+                Box::new(signed.to_cbor_value().unwrap()),
+            )),
+        )
+        .to_vec()
+        .unwrap();
+
+        for encoded in [untagged, wrapped] {
+            let status = StatusListResponse::Cwt(encoded)
+                .verify(&reference, 100, &Es256Verifier, &key)
+                .unwrap();
+            assert_eq!(status, 1);
+        }
+    }
+
+    #[test]
+    fn authorizes_the_protected_cwt_signing_chain() {
+        let signer = Es256Signer::generate("12".into()).unwrap();
+        let chain = Builder::dummy()
+            .generate_x5chain(&signer.public_key_pem().unwrap(), None)
+            .unwrap();
+        let certificates = chain.as_bytes().unwrap();
+        let fingerprint = jwk_sha256_thumbprint_bytes(signer.public_jwk().unwrap()).unwrap();
+        let reference = StatusClaim::new(URI.parse().unwrap(), 0);
         let typ = Value::Text(STATUS_LIST_CWT_MEDIA_TYPE.into());
         let mut message = token(&signer, claims(), Some(typ), None);
-        message.unprotected.rest.push((
+        message.protected.header.rest.push((
             X5CHAIN_HEADER,
-            Value::Array(vec![Value::Bytes(vec![0x01]), Value::Bytes(vec![0x02])]),
+            Value::Array(certificates.iter().cloned().map(Value::Bytes).collect()),
         ));
-        let encoded = message.to_tagged_vec().unwrap();
-        let parsed = CwtStatusListToken::parse(&encoded).unwrap();
-        assert_eq!(
-            parsed.x5chain().unwrap(),
-            Some(vec![&[0x01][..], &[0x02][..]])
-        );
+        message.signature = signer.sign(&message.tbs_data(&[])).unwrap();
+        let response = StatusListResponse::Cwt(message.clone().to_tagged_vec().unwrap());
+        let status = response
+            .verify_with_certificate(
+                &reference,
+                100,
+                &Es256Verifier,
+                |parsed_chain, key, presented| -> Result<()> {
+                    assert_eq!(parsed_chain, &chain);
+                    assert_eq!(presented, certificates);
+                    assert_eq!(
+                        jwk_sha256_thumbprint_bytes(key.clone()).unwrap(),
+                        fingerprint
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(status, 1);
+
+        message
+            .unprotected
+            .rest
+            .push(message.protected.header.rest.pop().unwrap());
+        message.signature = signer.sign(&message.tbs_data(&[])).unwrap();
+        let response = StatusListResponse::Cwt(message.to_tagged_vec().unwrap());
+        let error = response
+            .verify_with_certificate(&reference, 100, &Es256Verifier, |_, _, _| -> Result<()> {
+                panic!("an unprotected certificate must not reach the policy")
+            })
+            .unwrap_err();
+        assert!(matches!(error.error, Error::InvalidSignerCertificate));
     }
 
     #[test]
     fn rejects_invalid_cwt_envelopes_and_signatures() {
         let signer = Es256Signer::generate("12".into()).unwrap();
         let key = signer.public_jwk().unwrap();
-        let uri = URI.parse::<UriBuf>().unwrap();
+        let reference = StatusClaim::new(URI.parse().unwrap(), 0);
         let typ = Value::Text(STATUS_LIST_CWT_MEDIA_TYPE.into());
         let signed = token(&signer, claims(), Some(typ.clone()), None);
-        let untagged = signed.clone().to_vec().unwrap();
-        let wrong_tag = Value::Tag(61, Box::new(signed.clone().to_cbor_value().unwrap()))
+        let wrong_tag = Value::Tag(17, Box::new(signed.clone().to_cbor_value().unwrap()))
             .to_vec()
             .unwrap();
+        let cwt_tag_without_sign1_tag =
+            Value::Tag(CWT_TAG, Box::new(signed.clone().to_cbor_value().unwrap()))
+                .to_vec()
+                .unwrap();
         let unprotected_type = token(&signer, claims(), None, Some(typ.clone()))
             .to_tagged_vec()
             .unwrap();
         let duplicate_type = token(&signer, claims(), Some(typ.clone()), Some(typ))
             .to_tagged_vec()
             .unwrap();
-        for invalid in [untagged, wrong_tag, unprotected_type, duplicate_type] {
+        for invalid in [
+            wrong_tag,
+            cwt_tag_without_sign1_tag,
+            unprotected_type,
+            duplicate_type,
+        ] {
             assert!(CwtStatusListToken::parse(&invalid).is_err());
         }
 
         let mut tampered = signed.to_tagged_vec().unwrap();
         *tampered.last_mut().unwrap() ^= 1;
         let error = StatusListResponse::Cwt(tampered)
-            .verify(&Es256Verifier, &key, 100, &uri)
+            .verify(&reference, 100, &Es256Verifier, &key)
             .unwrap_err();
         assert!(matches!(
             error.error,
@@ -471,10 +570,10 @@ mod tests {
                 None,
             );
             StatusListResponse::Cwt(token.to_tagged_vec().unwrap()).verify(
+                &StatusClaim::new(uri.to_owned(), 0),
+                now,
                 &Es256Verifier,
                 &key,
-                now,
-                uri,
             )
         };
 

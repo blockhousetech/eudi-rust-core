@@ -45,18 +45,13 @@
 //! known before retrieval, and the token must name the credential's issuer.
 //! Use [`StatusListToken::verify`] for the same check on a JWT already in hand.
 //!
-//! The shared JWT and CWT path separates fetching from verification. After
-//! verifying the credential, retrieve its list with [`StatusClaim::fetch`] and
-//! a [`StatusListClient`], or construct a [`StatusListResponse`] from your own
-//! transport. Use [`StatusListResponse::parse`] if you need header hints to
-//! resolve the key, then authorize it for the credential's list and call
-//! [`UnverifiedStatusListToken::verify`]. If you already have an authorized key,
-//! [`StatusListResponse::verify`] parses and verifies in one call. Both paths
-//! bind the token to the list URI and accept an optional issuer claim.
-//!
-//! Use [`VerifiedStatusList::status`] to look up the credential's index.
-//! The verified list also exposes timestamps and cache lifetime for the
-//! caller's freshness policy.
+//! After verifying the credential, use [`StatusClaim::fetch`] with a
+//! [`StatusListClient`] or construct a [`StatusListResponse`] from your own
+//! transport. [`StatusListResponse::verify_with_certificate`] extracts the
+//! token's signing certificate chain and calls your signer authorization
+//! policy. [`StatusListResponse::verify`] takes a key you already authorized.
+//! Both methods verify JWT or CWT, bind the list to the credential's URI, and
+//! return the status at its index.
 //!
 //! # Example
 //!
@@ -135,16 +130,11 @@
 //!     1,
 //! );
 //!
-//! // Fetch and parse either format.
+//! // Fetch and verify the status using the authorized key.
 //! let response = tokio_test::block_on(status_claim.fetch(&client)).unwrap();
-//! let token = response.parse().unwrap();
-//! assert_eq!(token.key_id(), Some(b"example_kid".as_slice()));
-//!
-//! // This example already has the authorized key for the list.
-//! let list = token
-//!     .verify(&Es256Verifier, &public_jwk, 1000, status_claim.uri())
+//! let status = response
+//!     .verify(&status_claim, 1000, &Es256Verifier, &public_jwk)
 //!     .unwrap();
-//! let status = list.status(&status_claim).unwrap();
 //! assert_eq!(status, 0b01);
 //! ```
 //!
@@ -153,25 +143,20 @@
 pub mod client;
 mod cwt;
 mod error;
+mod jwt;
 mod status_list;
-mod status_list_token;
 mod utils;
 mod vc_claim;
-mod verified;
 
 pub use bh_jws_utils::jwt::Error as JwtError;
 pub use client::{
     StatusListClient, StatusListResponse, STATUS_LIST_CWT_MEDIA_TYPE, STATUS_LIST_JWT_MEDIA_TYPE,
 };
-pub use cwt::CwtStatusListToken;
 pub use error::{Error, Result};
 pub use iref::{InvalidUri, UriBuf};
+pub use jwt::{StatusListToken, StatusListTokenClaims, StatusListTokenHeader};
 pub use status_list::{StatusBits, StatusList, StatusListInternal};
-pub use status_list_token::{
-    StatusListToken, StatusListTokenClaims, StatusListTokenHeader, UnverifiedStatusListToken,
-};
 pub use vc_claim::StatusClaim;
-pub use verified::VerifiedStatusList;
 
 /// Reexporting the [`bh_jws_utils`] crate's JWT types for convenience.
 pub mod token {
