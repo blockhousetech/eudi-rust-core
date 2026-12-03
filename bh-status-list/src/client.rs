@@ -17,10 +17,11 @@
 
 use std::future::Future;
 
-use bh_jws_utils::{JwkPublic, SignatureVerifier};
-use iref::Uri;
+use bh_jws_utils::{public_jwk_from_x5chain_leaf, JwkPublic, SignatureVerifier, SigningAlgorithm};
+use bherror::{traits::PropagateError as _, BhError};
+use bhx5chain::X5Chain;
 
-use crate::{UnverifiedStatusListToken, UriBuf, VerifiedStatusList};
+use crate::{cwt::CwtStatusListToken, jwt::JwtStatusListToken, Error, StatusClaim, UriBuf};
 
 /// The media type for a JWT Status List Token.
 pub const STATUS_LIST_JWT_MEDIA_TYPE: &str = "application/statuslist+jwt";
@@ -35,41 +36,65 @@ pub const STATUS_LIST_CWT_MEDIA_TYPE: &str = "application/statuslist+cwt";
 pub enum StatusListResponse {
     /// JWT Status List Token in JWS compact serialization.
     Jwt(String),
-    /// CWT Status List Token as binary, tagged `COSE_Sign1`.
+    /// CWT Status List Token as binary `COSE_Sign1`.
     Cwt(Vec<u8>),
 }
 
 impl StatusListResponse {
-    /// Parses either wire format for signing-key resolution before verification.
+    /// Verifies either token format with an authorized key and returns the
+    /// credential's raw status code.
     ///
-    /// The returned header fields are untrusted key-selection hints.
-    pub fn parse(&self) -> crate::Result<UnverifiedStatusListToken<'_>> {
-        UnverifiedStatusListToken::parse(self)
-    }
-
-    /// Verifies the token against the credential's Status List URI.
-    ///
-    /// Supply the public key authorized for this credential's list and a
-    /// verifier for an allowed signing algorithm. Pass Unix time in seconds
-    /// and the URI from the verified credential, including when the fetch
-    /// followed a redirect. The token's subject must match this URI exactly.
+    /// Supply the status reference from the verified credential and Unix time
+    /// in seconds. The token's subject must match the credential's list URI
+    /// exactly, including when fetching followed a redirect.
     ///
     /// The signature and applicable claims are checked before the list is
     /// decompressed. The issuer claim is optional. Tokens carrying an audience
     /// claim are rejected because this API has no expected audience.
-    ///
-    /// Call [`VerifiedStatusList::status`] to check the credential's index.
-    /// When resolving the key from token headers, use [`Self::parse`] and
-    /// then [`UnverifiedStatusListToken::verify`].
     pub fn verify(
         &self,
+        reference: &StatusClaim,
+        current_time: u64,
         verifier: &(impl SignatureVerifier + ?Sized),
         public_key: &JwkPublic,
+    ) -> crate::Result<u8> {
+        ParsedStatusListToken::parse(self)?.verify(reference, current_time, verifier, public_key)
+    }
+
+    /// Verifies either token format using its embedded signing certificate
+    /// and returns the credential's raw status code.
+    ///
+    /// The crate decodes JWT `x5c` or protected COSE `x5chain` and extracts
+    /// the leaf's public key. Certificate key extraction currently supports ES256.
+    /// The callback must authorize that key for the credential's list. It
+    /// receives the parsed chain, leaf JWK, and original DER certificates in
+    /// wire order so it can also apply policy to the chain as presented.
+    ///
+    /// After authorization, the same verification rules as [`Self::verify`]
+    /// apply. A status code of zero denotes valid status.
+    pub fn verify_with_certificate<E: BhError>(
+        &self,
+        reference: &StatusClaim,
         current_time: u64,
-        uri: &Uri,
-    ) -> crate::Result<VerifiedStatusList> {
-        self.parse()?
-            .verify(verifier, public_key, current_time, uri)
+        verifier: &(impl SignatureVerifier + ?Sized),
+        authorize_signer: impl FnOnce(&X5Chain, &JwkPublic, &[Vec<u8>]) -> bherror::Result<(), E>,
+    ) -> crate::Result<u8> {
+        let token = ParsedStatusListToken::parse(self)?;
+        let algorithm = token.algorithm();
+        if algorithm != verifier.algorithm() {
+            return Err(
+                bherror::Error::root(Error::TokenSignatureVerificationFailed)
+                    .ctx("Status List Token algorithm does not match the verifier"),
+            );
+        }
+
+        let certificates = token.certificates()?;
+        let chain =
+            X5Chain::from_raw_bytes(&certificates).with_err(|| Error::InvalidSignerCertificate)?;
+        let key = public_jwk_from_x5chain_leaf(&chain, &algorithm, None)
+            .with_err(|| Error::InvalidSignerCertificate)?;
+        authorize_signer(&chain, &key, &certificates).with_err(|| Error::UnauthorizedSigner)?;
+        token.verify(reference, current_time, verifier, &key)
     }
 }
 
@@ -88,4 +113,47 @@ pub trait StatusListClient {
         &self,
         uri: &UriBuf,
     ) -> impl Future<Output = Result<StatusListResponse, Self::Err>>;
+}
+
+enum ParsedStatusListToken<'a> {
+    Jwt(JwtStatusListToken<'a>),
+    Cwt(CwtStatusListToken),
+}
+
+impl<'a> ParsedStatusListToken<'a> {
+    fn parse(response: &'a StatusListResponse) -> crate::Result<Self> {
+        match response {
+            StatusListResponse::Jwt(token) => JwtStatusListToken::parse(token).map(Self::Jwt),
+            StatusListResponse::Cwt(token) => CwtStatusListToken::parse(token).map(Self::Cwt),
+        }
+    }
+
+    fn algorithm(&self) -> SigningAlgorithm {
+        match self {
+            Self::Jwt(token) => token.algorithm(),
+            Self::Cwt(token) => token.algorithm(),
+        }
+    }
+
+    fn certificates(&self) -> crate::Result<Vec<Vec<u8>>> {
+        match self {
+            Self::Jwt(token) => token.certificates(),
+            Self::Cwt(token) => token.certificates(),
+        }
+    }
+
+    fn verify(
+        self,
+        reference: &StatusClaim,
+        current_time: u64,
+        verifier: &(impl SignatureVerifier + ?Sized),
+        public_key: &JwkPublic,
+    ) -> crate::Result<u8> {
+        let uri = reference.uri();
+        let list = match self {
+            Self::Jwt(token) => token.verify(verifier, public_key, current_time, uri),
+            Self::Cwt(token) => token.verify(verifier, public_key, current_time, uri),
+        }?;
+        list.status_at(reference.idx())
+    }
 }

@@ -78,9 +78,6 @@ impl StatusClaim {
     /// Fetches the referenced Status List Token for subsequent verification.
     ///
     /// Verify the credential carrying this reference before fetching the token.
-    /// This calls [`StatusListClient::get_status`] with [`Self::uri`]. The
-    /// response can be inspected for signing-key hints before calling
-    /// [`StatusListResponse::verify`].
     pub async fn fetch<C, E>(&self, client: &C) -> Result<StatusListResponse>
     where
         E: BhError,
@@ -98,9 +95,8 @@ impl StatusClaim {
     /// `iss` as its issuer. Returns the verified JWT claims and the raw
     /// credential status, in that order.
     ///
-    /// To resolve a key after fetching or to handle either format, use
-    /// [`Self::fetch`], [`StatusListResponse::verify`], and
-    /// [`crate::VerifiedStatusList::status`].
+    /// To verify either format with a caller-provided signer policy, use
+    /// [`StatusListResponse::verify_with_certificate`] on the fetched token.
     pub async fn evaluate<C, E>(
         &self,
         client: &C,

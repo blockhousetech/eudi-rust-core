@@ -54,6 +54,14 @@ pub enum Error {
     #[strum(to_string = "Unable to verify the signature of the Status List Token")]
     TokenSignatureVerificationFailed,
 
+    /// Error when the embedded signing certificate chain is absent or unusable.
+    #[strum(to_string = "Missing or invalid Status List Token signing certificate")]
+    InvalidSignerCertificate,
+
+    /// Error when the caller's policy rejects the token's signer.
+    #[strum(to_string = "Status List Token signer was not authorized")]
+    UnauthorizedSigner,
+
     /// Error when the token header `typ` value is invalid.
     #[strum(to_string = "JWT header `typ` MUST be \"statuslist+jwt\", but is \"{0}\"")]
     InvalidTokenHeaderTyp(String),
