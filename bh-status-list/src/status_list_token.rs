@@ -24,15 +24,15 @@ use bh_jws_utils::{jwt, JwkPublic, JwtSigner, JwtVerifier, SignatureVerifier, Si
 use bherror::traits::{ForeignBoxed as _, ForeignError as _};
 use bhx5chain::JwtX5Chain;
 use iref::Uri;
-use serde::{
-    de::{DeserializeOwned, IgnoredAny},
-    Deserialize, Serialize,
-};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 
 use crate::{
     status_list::EncodedStatusList,
     token,
-    utils::claims::{validate_claims, validate_numeric_dates},
+    utils::{
+        claims::{validate_claims, validate_numeric_dates},
+        jwt::{parse_jwt_token_unverified, sign_jwt_token},
+    },
     Error, Result, StatusList, UriBuf,
 };
 
@@ -101,9 +101,7 @@ impl<'a> JwtStatusListToken<'a> {
 /// More can be read [here][1].
 ///
 /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.1
-pub struct StatusListToken<S> {
-    signature: S,
-}
+pub struct StatusListToken<S>(jwt::Token<StatusListTokenHeader, StatusListTokenClaims, S>);
 
 impl StatusListToken<token::Signed> {
     /// Creates a new **SIGNED** `StatusListToken`.
@@ -115,9 +113,6 @@ impl StatusListToken<token::Signed> {
     ///   used to sign the token,
     /// - `key`: an implementation of the algorithm used to sign the token with
     ///   the specific private key.
-    ///
-    /// If you supply `x5c`, ensure its leaf certificate matches the signing
-    /// key.
     ///
     /// # Errors
     ///
@@ -142,15 +137,14 @@ impl StatusListToken<token::Signed> {
             b64: None,
         };
 
-        let token_string = sign_jwt_token(&header, &claims, key)?;
-        Ok(Self {
-            signature: token::Signed { token_string },
-        })
+        let signed_token = sign_jwt_token(header, claims, key)?;
+
+        Ok(Self(signed_token))
     }
 
     /// Returns the [`StatusListToken`] token as a `&str`.
     pub fn as_str(&self) -> &str {
-        &self.signature.token_string
+        self.0.as_str()
     }
 }
 
@@ -223,12 +217,6 @@ impl StatusListTokenHeader {
 impl jwt::JoseHeader for StatusListTokenHeader {
     fn algorithm_type(&self) -> jwt::AlgorithmType {
         self.alg.into()
-    }
-}
-
-impl jwt::JoseHeader for &StatusListTokenHeader {
-    fn algorithm_type(&self) -> jwt::AlgorithmType {
-        jwt::JoseHeader::algorithm_type(*self)
     }
 }
 
@@ -330,34 +318,6 @@ fn claim_present<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<bool, D::Error> {
     IgnoredAny::deserialize(deserializer)?;
     Ok(true)
-}
-
-/// Signs a Status List JWT Token.
-///
-/// # Errors
-///
-/// If the signing of the token fails, the [`Error::TokenSigningFailed`] is
-/// returned.
-fn sign_jwt_token(
-    header: &StatusListTokenHeader,
-    claims: &StatusListTokenClaims,
-    key: &impl JwtSigner,
-) -> Result<String> {
-    let signed: jwt::Token<_, _, token::Signed> = key
-        .sign_jwt(jwt::Token::new(header, claims))
-        .foreign_boxed_err(|| Error::TokenSigningFailed)?;
-    Ok(signed.into())
-}
-
-/// Parses the given JWT `token` without verifying its signature.
-///
-/// # Errors
-/// The function returns [`Error::TokenParsingFailed`] if it is unable to parse
-/// the JWT token.
-fn parse_jwt_token_unverified<C: DeserializeOwned>(
-    token: &str,
-) -> Result<jwt::Token<StatusListTokenHeader, C, jwt::token::Unverified<'_>>> {
-    jwt::Token::parse_unverified(token).foreign_err(|| Error::TokenParsingFailed)
 }
 
 #[cfg(test)]
@@ -565,7 +525,10 @@ mod tests {
             crit: None,
             b64: None,
         };
-        let jwt = sign_jwt_token(&header, &claims, &DummySigner(Es256, true)).unwrap();
+        let jwt = sign_jwt_token(header, claims, &DummySigner(Es256, true))
+            .unwrap()
+            .as_str()
+            .to_owned();
 
         let err = StatusListTokenHeader::unverified_from_token(&jwt)
             .err()

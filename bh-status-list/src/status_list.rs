@@ -13,13 +13,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+use bherror::traits::ForeignError as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use crate::{
     utils::{
         byte_and_inner_idx, check_status_against_bits, compress_and_encode, decode_and_decompress,
-        decode_base64url, decompress_deflate_zlib, statuses_per_byte,
+        decompress_deflate_zlib, statuses_per_byte,
     },
     Error, Result, UriBuf,
 };
@@ -88,14 +89,15 @@ pub struct StatusListInternal {
 
 /// A list of status values for all the referenced Verifiable Credentials.
 ///
-/// Each credential's status occupies a fixed number of bits. The credential
-/// carries the index of its status in the list.
+/// It is basically an ordered list of bits, where the status of each Credential
+/// is represented with a fixed amount of `bits`. Verifiable Credential will
+/// then also contain an exact index pointing at its status within this list.
 ///
 /// More about Status Lists can be read [here][1], and more about its parameters
 /// [here][2].
 ///
-/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4
-/// [2]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.2
+/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#name-status-list
+/// [2]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#name-status-list-in-json-format
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusList {
     /// The number of bits that each Verifiable Credential uses in the Status
@@ -122,7 +124,7 @@ pub struct StatusList {
     ///
     /// More can be read [here][1].
     ///
-    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-9
+    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#name-status-list-aggregation
     #[serde(skip_serializing_if = "Option::is_none")]
     aggregation_uri: Option<UriBuf>,
 }
@@ -137,7 +139,11 @@ pub(crate) struct EncodedStatusList {
 
 impl EncodedStatusList {
     pub(crate) fn decode(self) -> Result<StatusList> {
-        StatusList::from_compressed(self.bits, decode_base64url(self.lst)?, self.aggregation_uri)
+        Ok(StatusList {
+            bits: self.bits,
+            lst: decode_and_decompress(self.lst)?,
+            aggregation_uri: self.aggregation_uri,
+        })
     }
 }
 
@@ -183,7 +189,7 @@ impl StatusListInternal {
         &self.status_list
     }
 
-    /// Loads a [`StatusList`] and its logical size into a mutable list.
+    /// Creates a new [`StatusList`] from its exact parts.
     ///
     /// This function exists as a convenience for Status List Owners to be able
     /// to store the Status List field by field and load it later to utilize the
@@ -191,12 +197,17 @@ impl StatusListInternal {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InconsistentSize`] unless `lst` is empty with a size
-    /// of zero or the last logical entry, at index `size - 1`, is in the last
-    /// byte of `lst` and all following bits are zero.
+    /// The `size` argument **MUST** point to the last `byte` of the `lst` and
+    /// all the statuses from there until the end of the last `byte` (and
+    /// consequently the `lst` itself) need to be set to `0`, otherwise, the
+    /// [`Error::InconsistentSize`] is returned.
     ///
-    /// Supply the original `size` because trailing zero bits can represent
-    /// either recorded statuses or padding.
+    /// # Note
+    ///
+    /// The `size` argument can still be abused to rewrite all the trailing
+    /// statuses set to `0` in the last `byte`, but there is no way to add a
+    /// check for that, so the caller needs not to mess with the `size` in order
+    /// to prevent bugs.
     pub fn new_from_parts(
         bits: StatusBits,
         lst: Vec<u8>,
@@ -333,7 +344,7 @@ impl StatusListInternal {
 }
 
 impl StatusList {
-    /// Builds a list from its ZLIB-compressed bytes.
+    /// Builds a list from the ZLIB-compressed bytes carried directly in a CWT.
     pub(crate) fn from_compressed(
         bits: StatusBits,
         lst: impl AsRef<[u8]>,
@@ -341,7 +352,7 @@ impl StatusList {
     ) -> Result<Self> {
         Ok(Self {
             bits,
-            lst: decompress_deflate_zlib(lst)?,
+            lst: decompress_deflate_zlib(lst).foreign_err(|| Error::Decompression)?,
             aggregation_uri,
         })
     }
@@ -364,7 +375,7 @@ impl StatusList {
         self.bits
     }
 
-    /// Returns the packed, uncompressed status bytes.
+    /// Gets the reference to the raw Status List data.
     pub fn lst(&self) -> &[u8] {
         &self.lst
     }
@@ -376,8 +387,8 @@ impl StatusList {
 
     /// Returns the status at the given `index`.
     ///
-    /// Returns `None` if the index is outside the packed bytes. An index that
-    /// points into padding in the last byte returns the stored value there.
+    /// If the `index` is out of bounds for the current [`StatusList`], `None`
+    /// is returned.
     pub fn get(&self, index: usize) -> Option<u8> {
         let (byte_idx, inner_idx) = byte_and_inner_idx(self.bits, index);
 
@@ -503,7 +514,7 @@ mod tests {
 
     /// Taken from [this example][1].
     ///
-    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.2
+    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#section-4-3
     #[test]
     fn test_status_list_one_bit_push() {
         let bits = StatusBits::One;
@@ -515,7 +526,7 @@ mod tests {
 
     /// Taken from [this example][1].
     ///
-    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.2
+    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#name-status-list-token-with-2-bi
     #[test]
     fn test_status_list_two_bits_push() {
         let bits = StatusBits::Two;
@@ -566,7 +577,7 @@ mod tests {
 
     /// Taken from [this example][1].
     ///
-    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.2
+    /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#section-4-3
     #[test]
     fn test_status_list_deserialize() {
         let bits = StatusBits::One;
