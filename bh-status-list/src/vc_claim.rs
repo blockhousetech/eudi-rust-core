@@ -20,13 +20,13 @@ use crate::{Error, Result, StatusListClient, StatusListResponse, UriBuf};
 
 /// The contents of the `status` claim contained in the Verifiable Credential.
 ///
-/// The `status_list` member of the `status` claim contains a URI (`uri`) for
-/// fetching the Status List Token and the credential's index (`idx`) in the
-/// list.
+/// The `status` claim consists of the URI (`uri`) where a Status List can be
+/// fetched and the index (`idx`) of a current Verifiable Credential within that
+/// Status List.
 ///
 /// More can be read [here][1].
 ///
-/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-6.2
+/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#name-referenced-token
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusClaim {
     /// Contents of the `status` claim.
@@ -44,8 +44,11 @@ struct StatusListPointer {
     /// List pointed to by the `uri` parameter.
     idx: u64,
 
-    /// The URI for fetching the Status List Token. It must exactly match the
-    /// token's `sub` claim.
+    /// The URI pointing to the Status List or Status List Token that contain
+    /// the status of a current Verifiable Credential.
+    ///
+    /// If it points to a Status List Token, it **MUST** be equal to the `sub`
+    /// claim of the Status List Token.
     uri: UriBuf,
 }
 
@@ -62,7 +65,7 @@ impl StatusClaim {
         self.status_list.idx
     }
 
-    /// Gets the URI for fetching the Status List Token.
+    /// Gets the URI pointing to the Status List
     pub fn uri(&self) -> &UriBuf {
         &self.status_list.uri
     }
