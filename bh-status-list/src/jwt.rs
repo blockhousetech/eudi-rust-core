@@ -106,7 +106,7 @@ impl<'a> JwtStatusListToken<'a> {
 ///
 /// More can be read [here][1].
 ///
-/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.1
+/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03#name-status-list-token
 pub struct StatusListToken<S>(jwt::Token<StatusListTokenHeader, StatusListTokenClaims, S>);
 
 impl StatusListToken<token::Signed> {
@@ -244,14 +244,16 @@ pub struct StatusListTokenClaims {
     /// It is expressed in seconds since the *UNIX* epoch.
     pub iat: u64,
 
-    /// The optional time at which the Status List Token expires.
+    /// The optional expiration time of the Status List Token, after which the
+    /// token is not valid anymore.
     ///
     /// It is expressed in seconds since the *UNIX* epoch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exp: Option<u64>,
 
-    /// An optional positive duration in seconds from when the token was
-    /// fetched. It tells caches when to fetch a fresh copy.
+    /// The optional *time-to-live* parameter, specifying the maximum amount of
+    /// time, in seconds, that the Status List Token can be cached before a
+    /// fresh copy should be retrieved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u64>,
 
@@ -266,9 +268,11 @@ impl StatusListTokenClaims {
     /// - `iss`: the unique identifier of the Issuer of the Status List Token,
     /// - `sub`: the URI of the Status List Token,
     /// - `iat`: the time at which the Status List Token was issued,
-    /// - `exp`: the optional time at which the Status List Token expires,
-    /// - `ttl`: an optional positive cache duration in seconds from the time of
-    ///   retrieval,
+    /// - `exp`: the expiration time of the Status List Token, after which the
+    ///   token is not valid anymore,
+    /// - `ttl`: the *time-to-live* parameter, specifying the maximum amount of
+    ///   time, in seconds, that the Status List Token can be cached before a
+    ///   fresh copy should be retrieved,
     /// - `status_list`: the Status List contained in the token.
     ///
     /// # Note

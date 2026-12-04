@@ -22,10 +22,10 @@
 //! used to keep track of statuses of specific Verifiable Credentials (in the
 //! specification called the *Referenced Tokens*), e.g. active, revoked, etc.
 //!
-//! Status issuers maintain lists and sign the tokens that carry them. A
-//! credential with a status reference contains the URI of its Status List
-//! Token and the index of its status in that list. The status issuer and
-//! credential issuer can be separate parties.
+//! The Status Lists are created, updated and **signed** by issuers of
+//! Verifiable Credentials, and are publicly available. They contain statuses of
+//! multiple credentials, where each credential contains an URI to fetch a
+//! Status List and an index of its status on that list.
 //!
 //! The crate issues JWT Status List Tokens and verifies JWT and signed CWT
 //! Status List Tokens.
@@ -33,10 +33,14 @@
 //! # Details
 //!
 //! The main data structures available in the crate are the [`StatusList`],
-//! [`StatusListInternal`], [`StatusClaim`] and [`StatusListToken`]. Use
-//! [`StatusListInternal`] to build and update a list and [`StatusList`] to
-//! read its entries. [`StatusListToken`] represents a signed JWT,
-//! and [`StatusClaim`] holds a credential's reference to a list entry.
+//! [`StatusListInternal`], [`StatusClaim`] and [`StatusListToken`]. The
+//! [`StatusList`] and [`StatusListInternal`] structs are used to create and
+//! manage the Status List, while the [`StatusListToken`] struct is used to
+//! create and manage the Status List Token while [`StatusClaim`] represents a
+//! single status claim within a Status List.
+//!
+//! The trait [`StatusListClient`] is provided to allow the user to implement
+//! their own client to fetch the Status List from a given URI.
 //!
 //! # Verification
 //!
@@ -46,8 +50,8 @@
 //! token's signing certificate chain and calls your signer authorization
 //! policy before verifying the token signature. [`StatusListResponse::verify`]
 //! takes a key you already authorized.
-//! Both methods verify JWT or CWT, bind the list to the credential's URI, and
-//! return the status at its index.
+//! Both methods verify JWT or CWT, match the token's subject to the list URI
+//! in the credential, and return the status at the referenced index.
 //!
 //! # Example
 //!
@@ -131,10 +135,12 @@
 //! let status = response
 //!     .verify(&status_claim, 1000, &Es256Verifier, &public_jwk)
 //!     .unwrap();
+//!
+//! // Check the status we retrieved from the client.
 //! assert_eq!(status, 0b01);
 //! ```
 //!
-//! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21
+//! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03
 
 pub mod client;
 mod cwt;
@@ -155,7 +161,7 @@ pub use jwt::{StatusListToken, StatusListTokenClaims, StatusListTokenHeader};
 pub use status_list::{StatusBits, StatusList, StatusListInternal};
 pub use vc_claim::StatusClaim;
 
-/// Reexports the [`bh_jws_utils`] JWT signing state.
+/// Reexporting the [`bh_jws_utils`] crate's JWT signing type for convenience.
 pub mod token {
     pub use bh_jws_utils::jwt::token::Signed;
 }

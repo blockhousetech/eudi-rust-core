@@ -1,12 +1,13 @@
 # bh-status-list
 
 This library provides functionality for working with status list data structures
-based on the [IETF Token Status List draft `-21`][1].
+as defined in the [IETF Token Status List specification][1]
 
-## Creating lists
+## Details
 
-Use `StatusListInternal` to build and update lists, and `StatusListToken` to issue
-JWT Status List Tokens.
+The crate provides the `StatusList` struct that can be used to create and modify
+a status list and the `StatusListToken` struct used for generating the JWT
+containing the status list.
 
 ## Verifying lists
 
@@ -61,7 +62,7 @@ The changelog can be found [here](CHANGELOG.md).
 <sup> Licensed under <a href="../COPYING">GNU Affero General Public License,
 Version 3</a>. </sup>
 
-[1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21
+[1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03
 [2]: https://docs.rs/bh-status-list
 [3]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.2
 [4]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-14#section-5.2
