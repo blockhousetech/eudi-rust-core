@@ -31,8 +31,10 @@ pub const STATUS_LIST_CWT_MEDIA_TYPE: &str = "application/statuslist+cwt";
 
 /// A fetched Status List Token, before signature verification.
 ///
-/// An HTTP client selects the variant based on the response's allowed
-/// `Content-Type`.
+/// An HTTP client selects the variant based on the response's `Content-Type`
+/// as specified in [Token Status List draft -21 §8.2][1].
+///
+/// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-8.2
 pub enum StatusListResponse {
     /// JWT Status List Token in JWS compact serialization.
     Jwt(String),
