@@ -45,13 +45,16 @@
 //! # Verification
 //!
 //! After verifying the credential, use [`StatusClaim::fetch`] with a
-//! [`StatusListClient`] or construct a [`StatusListResponse`] from your own
-//! transport. [`StatusListResponse::verify_with_certificate`] extracts the
+//! [`StatusListClient`] to get a [`ParsedStatusListToken`], or construct a
+//! [`StatusListResponse`] from your own transport and call
+//! [`StatusListResponse::parse`]. [`ParsedStatusListToken::verify_with_certificate`] extracts the
 //! token's signing certificate chain and calls your signer authorization
-//! policy before verifying the token signature. [`StatusListResponse::verify`]
+//! policy before verifying the token signature. [`ParsedStatusListToken::verify`]
 //! takes a key you already authorized.
 //! Both methods verify JWT or CWT, match the token's subject to the list URI
 //! in the credential, and return the status at the referenced index.
+//! After verification, use [`ParsedStatusListToken::timing`] to apply your
+//! freshness and caching policy.
 //!
 //! # Example
 //!
@@ -100,8 +103,8 @@
 //!             iss_uri(),
 //!             status_list_uri(),
 //!             1000,
-//!             None,
-//!             None,
+//!             Some(1600),
+//!             Some(300),
 //!             status_list.status_list().clone(),
 //!         );
 //!         let status_list_token =
@@ -131,16 +134,23 @@
 //! );
 //!
 //! // Fetch and verify the status using the authorized key.
-//! let response = tokio_test::block_on(status_claim.fetch(&client)).unwrap();
-//! let status = response
+//! let token = tokio_test::block_on(status_claim.fetch(&client)).unwrap();
+//! let status = token
 //!     .verify(&status_claim, 1000, &Es256Verifier, &public_jwk)
 //!     .unwrap();
 //!
 //! // Check the status we retrieved from the client.
 //! assert_eq!(status, 0b01);
+//!
+//! // Read the verified token's timing claims for freshness and caching.
+//! let timing = token.timing();
+//! assert_eq!(timing.iat, 1000.0);
+//! assert_eq!(timing.nbf, None);
+//! assert_eq!(timing.exp, Some(1600.0));
+//! assert_eq!(timing.ttl, Some(300));
 //! ```
 //!
-//! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03
+//! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21
 
 pub mod client;
 mod cwt;
@@ -152,8 +162,8 @@ mod vc_claim;
 
 pub use bh_jws_utils::jwt::Error as JwtError;
 pub use client::{
-    SignerCertificate, StatusListClient, StatusListResponse, STATUS_LIST_CWT_MEDIA_TYPE,
-    STATUS_LIST_JWT_MEDIA_TYPE,
+    ParsedStatusListToken, SignerCertificate, StatusListClient, StatusListResponse,
+    StatusListTokenTiming, STATUS_LIST_CWT_MEDIA_TYPE, STATUS_LIST_JWT_MEDIA_TYPE,
 };
 pub use error::{Error, Result};
 pub use iref::{InvalidUri, UriBuf};

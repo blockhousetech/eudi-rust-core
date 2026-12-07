@@ -34,7 +34,8 @@ use iref::Uri;
 
 use crate::{
     utils::claims::{validate_claims, validate_numeric_dates},
-    Error, Result, StatusBits, StatusList, UriBuf, STATUS_LIST_CWT_MEDIA_TYPE,
+    Error, Result, StatusBits, StatusList, StatusListTokenTiming, UriBuf,
+    STATUS_LIST_CWT_MEDIA_TYPE,
 };
 
 const TYPE_HEADER: Label = Label::Int(16);
@@ -47,12 +48,13 @@ const CWT_TAG: u64 = 61;
 
 /// Parsed CWT Status List Token from a fetched response.
 pub(crate) struct CwtStatusListToken {
-    message: CoseSign1,
+    message: Box<CoseSign1>,
     algorithm: SigningAlgorithm,
+    claims: CwtClaims,
 }
 
 impl CwtStatusListToken {
-    /// Parses a `COSE_Sign1` and checks its protected header.
+    /// Parses a `COSE_Sign1` and its claims, and checks its protected header.
     ///
     /// [Draft -21][1] requires tag 18 for signed status lists and forbids
     /// outer tag 61. For compatibility, this parser also accepts the
@@ -65,17 +67,26 @@ impl CwtStatusListToken {
     /// [3]: https://www.rfc-editor.org/rfc/rfc8392.html#section-6
     pub(crate) fn parse(token: &[u8]) -> Result<Self> {
         let message = parse_cose_sign1(token)?;
-        if message.payload.is_none() {
-            return Err(bherror::Error::root(Error::TokenParsingFailed).ctx("missing CWT payload"));
-        }
+        let payload = message.payload.as_deref().ok_or_else(|| {
+            bherror::Error::root(Error::TokenParsingFailed).ctx("missing CWT payload")
+        })?;
         validate_headers(&message.protected.header, &message.unprotected)?;
         let algorithm = signing_algorithm(&message.protected.header)?;
-        Ok(Self { message, algorithm })
+        let claims = parse_claims(payload)?;
+        Ok(Self {
+            message: Box::new(message),
+            algorithm,
+            claims,
+        })
     }
 
     /// The signature algorithm advertised in the protected header.
     pub(crate) fn algorithm(&self) -> SigningAlgorithm {
         self.algorithm
+    }
+
+    pub(crate) fn timing(&self) -> StatusListTokenTiming {
+        self.claims.timing
     }
 
     /// Returns the unverified `x5chain` certificate bytes in wire order.
@@ -118,19 +129,28 @@ impl CwtStatusListToken {
     ///
     /// [1]: https://www.rfc-editor.org/rfc/rfc9052.html#section-4.4
     pub(crate) fn verify(
-        self,
+        &self,
         verifier: &(impl SignatureVerifier + ?Sized),
         public_key: &JwkPublic,
         current_time: u64,
         sub: &Uri,
     ) -> Result<StatusList> {
         self.verify_signature(verifier, public_key)?;
-        let payload = self
-            .message
-            .payload
-            .as_deref()
-            .ok_or_else(|| bherror::Error::root(Error::TokenParsingFailed))?;
-        verify_claims(payload, current_time, sub)
+        let claims = &self.claims;
+        validate_claims(
+            &claims.sub,
+            sub,
+            claims.iss.as_deref(),
+            claims.timing.ttl,
+            claims.audience_present,
+        )?;
+        validate_numeric_dates(
+            current_time,
+            claims.timing.iat,
+            claims.timing.exp,
+            claims.timing.nbf,
+        )?;
+        StatusList::from_compressed(claims.bits, &claims.lst, claims.aggregation_uri.clone())
     }
 
     fn verify_signature(
@@ -245,12 +265,21 @@ fn header_map(header: &Header) -> Result<BTreeMap<Label, Value>> {
     cbor_map(value)
 }
 
-/// Checks the supported claims in the authenticated payload and decodes the
-/// status list according to [draft -21 §5.2][1] and [RFC 8392 §3.1][2].
+struct CwtClaims {
+    iss: Option<String>,
+    sub: UriBuf,
+    timing: StatusListTokenTiming,
+    audience_present: bool,
+    bits: StatusBits,
+    lst: Vec<u8>,
+    aggregation_uri: Option<UriBuf>,
+}
+
+/// Parses the claims according to [draft -21 §5.2][1] and [RFC 8392 §3.1][2].
 ///
 /// [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.2
 /// [2]: https://www.rfc-editor.org/rfc/rfc8392.html#section-3.1
-fn verify_claims(payload: &[u8], current_time: u64, expected_sub: &Uri) -> Result<StatusList> {
+fn parse_claims(payload: &[u8]) -> Result<CwtClaims> {
     let mut claims =
         cbor_map(Value::from_slice(payload).foreign_err(|| Error::InvalidTokenClaims)?)?;
     let iss = claims
@@ -275,14 +304,7 @@ fn verify_claims(payload: &[u8], current_time: u64, expected_sub: &Uri) -> Resul
         return Err(invalid_claim("cti must be a byte string"));
     }
     let ttl = claims.remove(&TTL_CLAIM).map(unsigned).transpose()?;
-    validate_claims(
-        &sub,
-        expected_sub,
-        iss.as_deref(),
-        ttl,
-        claims.contains_key(&claim_label(CwtClaimName::Aud)),
-    )?;
-    validate_numeric_dates(current_time, iat, exp, nbf)?;
+    let audience_present = claims.contains_key(&claim_label(CwtClaimName::Aud));
 
     // Draft -21 §4.3 defines the CBOR map and carries the ZLIB-compressed lst
     // directly as bytes.
@@ -300,7 +322,15 @@ fn verify_claims(payload: &[u8], current_time: u64, expected_sub: &Uri) -> Resul
         .remove(&Label::Text("aggregation_uri".into()))
         .map(uri)
         .transpose()?;
-    StatusList::from_compressed(bits, lst, aggregation_uri)
+    Ok(CwtClaims {
+        iss,
+        sub,
+        timing: StatusListTokenTiming { iat, nbf, exp, ttl },
+        audience_present,
+        bits,
+        lst,
+        aggregation_uri,
+    })
 }
 
 fn claim_label(name: CwtClaimName) -> Label {
@@ -368,7 +398,7 @@ mod tests {
     use coset::{CoseSign1Builder, HeaderBuilder};
 
     use super::*;
-    use crate::{StatusClaim, StatusListResponse};
+    use crate::{StatusClaim, StatusListClient, StatusListResponse};
 
     const URI: &str = "https://example.com/statuslists/1";
 
@@ -414,6 +444,51 @@ mod tests {
     }
 
     #[test]
+    fn fetches_signed_cwt_with_timing_claims() {
+        struct Client(Vec<u8>);
+
+        impl StatusListClient for Client {
+            type Err = bherror::Error<Error>;
+
+            async fn get_status(&self, uri: &UriBuf) -> Result<StatusListResponse> {
+                assert_eq!(uri.as_str(), URI);
+                Ok(StatusListResponse::Cwt(self.0.clone()))
+            }
+        }
+
+        let signer = Es256Signer::generate("12".into()).unwrap();
+        let key = signer.public_jwk().unwrap();
+        let reference = StatusClaim::new(URI.parse().unwrap(), 0);
+        let typ = Value::Text(STATUS_LIST_CWT_MEDIA_TYPE.into());
+        let mut claims = claims();
+        claims.push((5.into(), Value::Float(100.5)));
+        let encoded = token(&signer, claims, Some(typ), None)
+            .to_tagged_vec()
+            .unwrap();
+        let parsed = tokio_test::block_on(reference.fetch(&Client(encoded))).unwrap();
+
+        assert_eq!(
+            parsed
+                .verify(&reference, 101, &Es256Verifier, &key)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            parsed.timing(),
+            StatusListTokenTiming {
+                iat: 100.25,
+                nbf: Some(100.5),
+                exp: Some(200.0),
+                ttl: Some(300),
+            }
+        );
+        let error = tokio_test::block_on(reference.fetch(&Client(vec![])))
+            .err()
+            .unwrap();
+        assert!(matches!(error.error, Error::TokenParsingFailed));
+    }
+
+    #[test]
     fn verifies_signed_cwt_for_both_protected_types() {
         let signer = Es256Signer::generate("12".into()).unwrap();
         let key = signer.public_jwk().unwrap();
@@ -425,9 +500,9 @@ mod tests {
             let encoded = token(&signer, claims(), Some(typ), None)
                 .to_tagged_vec()
                 .unwrap();
-            let response = StatusListResponse::Cwt(encoded);
+            let token = StatusListResponse::Cwt(encoded).parse().unwrap();
             let verify = |index| {
-                response.verify(
+                token.verify(
                     &StatusClaim::new(uri.clone(), index),
                     100,
                     &Es256Verifier,
@@ -461,6 +536,8 @@ mod tests {
 
         for encoded in [untagged, wrapped] {
             let status = StatusListResponse::Cwt(encoded)
+                .parse()
+                .unwrap()
                 .verify(&reference, 100, &Es256Verifier, &key)
                 .unwrap();
             assert_eq!(status, 1);
@@ -483,8 +560,10 @@ mod tests {
             Value::Array(certificates.iter().cloned().map(Value::Bytes).collect()),
         ));
         message.signature = signer.sign(&message.tbs_data(&[])).unwrap();
-        let response = StatusListResponse::Cwt(message.clone().to_tagged_vec().unwrap());
-        let status = response
+        let token = StatusListResponse::Cwt(message.clone().to_tagged_vec().unwrap())
+            .parse()
+            .unwrap();
+        let status = token
             .verify_with_certificate(
                 &reference,
                 100,
@@ -507,8 +586,9 @@ mod tests {
             .rest
             .push(message.protected.header.rest.pop().unwrap());
         message.signature = signer.sign(&message.tbs_data(&[])).unwrap();
-        let response = StatusListResponse::Cwt(message.to_tagged_vec().unwrap());
-        let error = response
+        let error = StatusListResponse::Cwt(message.to_tagged_vec().unwrap())
+            .parse()
+            .unwrap()
             .verify_with_certificate(&reference, 100, &Es256Verifier, |_| -> Result<()> {
                 panic!("an unprotected certificate must not reach the policy")
             })
@@ -548,6 +628,8 @@ mod tests {
         let mut tampered = signed.to_tagged_vec().unwrap();
         *tampered.last_mut().unwrap() ^= 1;
         let error = StatusListResponse::Cwt(tampered)
+            .parse()
+            .unwrap()
             .verify(&reference, 100, &Es256Verifier, &key)
             .unwrap_err();
         assert!(matches!(
@@ -568,12 +650,14 @@ mod tests {
                 Some(Value::Text(STATUS_LIST_CWT_MEDIA_TYPE.into())),
                 None,
             );
-            StatusListResponse::Cwt(token.to_tagged_vec().unwrap()).verify(
-                &StatusClaim::new(uri.to_owned(), 0),
-                now,
-                &Es256Verifier,
-                &key,
-            )
+            StatusListResponse::Cwt(token.to_tagged_vec().unwrap())
+                .parse()?
+                .verify(
+                    &StatusClaim::new(uri.to_owned(), 0),
+                    now,
+                    &Es256Verifier,
+                    &key,
+                )
         };
 
         let error = verify(claims(), 200, &uri).unwrap_err();

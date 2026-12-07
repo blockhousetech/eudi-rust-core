@@ -16,7 +16,7 @@
 use bherror::{traits::PropagateError as _, BhError};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, StatusListClient, StatusListResponse, UriBuf};
+use crate::{Error, ParsedStatusListToken, Result, StatusListClient, UriBuf};
 
 /// The contents of the `status` claim contained in the Verifiable Credential.
 ///
@@ -70,10 +70,17 @@ impl StatusClaim {
         &self.status_list.uri
     }
 
-    /// Fetches the referenced Status List Token for subsequent verification.
+    /// Fetches and parses the referenced JWT or signed CWT Status List Token.
     ///
     /// Verify the credential carrying this reference before fetching the token.
-    pub async fn fetch<C, E>(&self, client: &C) -> Result<StatusListResponse>
+    /// Verify the returned token before relying on its
+    /// [timing claims][ParsedStatusListToken::timing] for freshness or caching.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsuccessfulStatusFetch`] for client errors, or a token
+    /// parsing error if the response cannot be parsed.
+    pub async fn fetch<C, E>(&self, client: &C) -> Result<ParsedStatusListToken>
     where
         E: BhError,
         C: StatusListClient<Err = bherror::Error<E>>,
@@ -81,6 +88,7 @@ impl StatusClaim {
         client
             .get_status(self.uri())
             .await
-            .with_err(|| Error::UnsuccessfulStatusFetch(self.uri().clone()))
+            .with_err(|| Error::UnsuccessfulStatusFetch(self.uri().clone()))?
+            .parse()
     }
 }

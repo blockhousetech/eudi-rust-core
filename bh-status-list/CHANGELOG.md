@@ -16,6 +16,8 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ### Changed
 
+- `StatusClaim::fetch` returns a parsed JWT or CWT with `iat`, `nbf`, `exp`, and
+  `ttl` available for the caller's validity, freshness, and cache policy.
 - Authenticate tokens before decompressing their status lists.
 - Validate expiration and not-before claims and reject out-of-bounds status references.
 
@@ -23,8 +25,8 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 - Remove issuer-bound JWT verification through `StatusListToken::verify` and
   `StatusClaim::evaluate`, along with the `token::Verified` re-export and
-  `Error::InvalidTokenIss`. Use `StatusListResponse::verify` or
-  `StatusListResponse::verify_with_certificate` to verify a JWT or CWT and read
+  `Error::InvalidTokenIss`. Use `ParsedStatusListToken::verify` or
+  `ParsedStatusListToken::verify_with_certificate` to verify a JWT or CWT and read
   the referenced status.
 
 ## [0.3.0] - 2026-04-14

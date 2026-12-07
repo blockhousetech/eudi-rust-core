@@ -33,32 +33,47 @@ use crate::{
         decode_and_decompress,
         jwt::{parse_jwt_token_unverified, sign_jwt_token},
     },
-    Error, Result, StatusBits, StatusList, UriBuf,
+    Error, Result, StatusBits, StatusList, StatusListTokenTiming, UriBuf,
 };
 
 const STATUS_LIST_TOKEN_TYP: &str = "statuslist+jwt";
 
 /// Parsed JWT Status List Token from a fetched response.
-pub(crate) struct JwtStatusListToken<'a>(
-    jwt::Token<StatusListTokenHeader, JwtClaims, jwt::token::Unverified<'a>>,
-);
+pub(crate) struct JwtStatusListToken {
+    compact: String,
+    header: StatusListTokenHeader,
+    claims: JwtClaims,
+}
 
-impl<'a> JwtStatusListToken<'a> {
+impl JwtStatusListToken {
     /// Parses the compact JWT and checks its protected header.
-    pub(crate) fn parse(token: &'a str) -> Result<Self> {
-        let token = parse_jwt_token_unverified(token)?;
-        token.header().verify()?;
-        Ok(Self(token))
+    pub(crate) fn parse(compact: String) -> Result<Self> {
+        let (header, claims) = parse_jwt_token_unverified(&compact)?.into();
+        header.verify()?;
+        Ok(Self {
+            compact,
+            header,
+            claims,
+        })
     }
 
     /// The signature algorithm advertised in the protected header.
     pub(crate) fn algorithm(&self) -> SigningAlgorithm {
-        self.0.header().alg
+        self.header.alg
+    }
+
+    pub(crate) fn timing(&self) -> StatusListTokenTiming {
+        StatusListTokenTiming {
+            iat: self.claims.iat,
+            nbf: self.claims.nbf,
+            exp: self.claims.exp,
+            ttl: self.claims.ttl,
+        }
     }
 
     /// Returns the unverified JWT `x5c` certificate bytes in wire order.
     pub(crate) fn certificates(&self) -> Result<Vec<Vec<u8>>> {
-        let chain = self.0.header().x5c.clone().ok_or_else(|| {
+        let chain = self.header.x5c.clone().ok_or_else(|| {
             bherror::Error::root(Error::InvalidSignerCertificate).ctx("missing JWT x5c")
         })?;
         chain
@@ -74,16 +89,16 @@ impl<'a> JwtStatusListToken<'a> {
 
     /// Verifies the signature and claims against the expected Status List URI.
     pub(crate) fn verify(
-        self,
+        &self,
         verifier: &(impl SignatureVerifier + ?Sized),
         public_key: &JwkPublic,
         current_time: u64,
         sub: &Uri,
     ) -> Result<StatusList> {
-        let verified: jwt::Token<_, _, jwt::token::Verified> = verifier
-            .verify_jwt_signature(self.0, public_key)
+        verifier
+            .verify_jwt_signature(self, public_key)
             .foreign_boxed_err(|| Error::TokenSignatureVerificationFailed)?;
-        let (_, claims) = verified.into();
+        let claims = &self.claims;
         validate_claims(
             &claims.sub,
             sub,
@@ -96,9 +111,39 @@ impl<'a> JwtStatusListToken<'a> {
             bits,
             lst,
             aggregation_uri,
-        } = claims.status_list;
+        } = &claims.status_list;
         let lst = decode_and_decompress(lst)?;
-        Ok(StatusList::from_bytes(bits, lst, aggregation_uri))
+        Ok(StatusList::from_bytes(*bits, lst, aggregation_uri.clone()))
+    }
+}
+
+impl jwt::VerifyWithKey<()> for &JwtStatusListToken {
+    fn verify_with_key(
+        self,
+        key: &impl jwt::VerifyingAlgorithm,
+    ) -> std::result::Result<(), jwt::Error> {
+        let token_algorithm = self.algorithm().into();
+        let key_algorithm = key.algorithm_type();
+        if token_algorithm != key_algorithm {
+            return Err(jwt::Error::AlgorithmMismatch(
+                token_algorithm,
+                key_algorithm,
+            ));
+        }
+
+        // The JWT parser checked the three segments. Verify the original
+        // encoded header and payload without reserializing the parsed claims.
+        let (header, rest) = self
+            .compact
+            .split_once('.')
+            .ok_or(jwt::Error::NoClaimsComponent)?;
+        let (claims, signature) = rest
+            .split_once('.')
+            .ok_or(jwt::Error::NoSignatureComponent)?;
+        if !key.verify(header, claims, signature)? {
+            return Err(jwt::Error::InvalidSignature);
+        }
+        Ok(())
     }
 }
 
@@ -191,7 +236,7 @@ impl StatusListTokenHeader {
     ///
     /// Use the `kid` and `x5c` values as key-resolution hints. Authorize the
     /// resolved key for the credential's Status List before calling
-    /// [`crate::StatusListResponse::verify`].
+    /// [`crate::ParsedStatusListToken::verify`].
     ///
     /// The header must declare `typ` as `statuslist+jwt`. Headers carrying
     /// `crit` or `b64` are rejected.
@@ -317,7 +362,11 @@ struct JwtClaims {
     status_list: EncodedStatusList,
 }
 
-/// JWT list fields with `lst` kept as Base64url text until signature verification.
+/// The status list as carried in the JWT claims.
+///
+/// Deserializing a [`StatusList`] would decompress `lst` while parsing the
+/// unverified JWT. This struct keeps `lst` as Base64url text so the verifier
+/// can authenticate the JWT before decompressing the list.
 #[derive(Deserialize)]
 struct EncodedStatusList {
     bits: StatusBits,
@@ -511,15 +560,10 @@ mod tests {
 
     #[test]
     fn rejects_malformed_jwt() {
-        let reference = StatusClaim::new(str_to_uri("http://sub"), 0);
         let err = StatusListResponse::Jwt("invalid-token".into())
-            .verify(
-                &reference,
-                100,
-                &DummyVerifier(Ps384, Ok(true)),
-                &dummy_jwk(),
-            )
-            .unwrap_err();
+            .parse()
+            .err()
+            .unwrap();
 
         assert!(matches!(err.error, Error::TokenParsingFailed));
     }
@@ -558,16 +602,16 @@ mod tests {
     #[test]
     fn rejects_jwt_on_signature_verification_failure() {
         let reference = StatusClaim::new(str_to_uri("http://sub"), 0);
-        let response = StatusListResponse::Jwt(get_valid_jwt(Ps384, reference.uri().clone()));
+        let token = StatusListResponse::Jwt(get_valid_jwt(Ps384, reference.uri().clone()))
+            .parse()
+            .unwrap();
         let key = dummy_jwk();
         for verifier in [
             DummyVerifier(Ps256, Ok(true)),
             DummyVerifier(Ps384, Ok(false)),
             DummyVerifier(Ps384, Err(())),
         ] {
-            let err = response
-                .verify(&reference, 100, &verifier, &key)
-                .unwrap_err();
+            let err = token.verify(&reference, 100, &verifier, &key).unwrap_err();
             assert!(matches!(err.error, Error::TokenSignatureVerificationFailed));
         }
     }
@@ -576,10 +620,12 @@ mod tests {
     fn rejects_jwt_with_wrong_subject() {
         let sub = str_to_uri("http://sub");
         let sub_invalid = str_to_uri("http://sub-invalid");
-        let response = StatusListResponse::Jwt(get_valid_jwt(Es256, sub_invalid.clone()));
+        let token = StatusListResponse::Jwt(get_valid_jwt(Es256, sub_invalid.clone()))
+            .parse()
+            .unwrap();
         let reference = StatusClaim::new(sub.clone(), 0);
 
-        let err = response
+        let err = token
             .verify(
                 &reference,
                 100,
@@ -601,7 +647,7 @@ mod tests {
         let sub = str_to_uri("https://example.com/statuslists/1");
         let claims = json!({
             "sub": sub.as_str(),
-            "iat": 100,
+            "iat": 100.25,
             "nbf": 100.25,
             "exp": 200,
             "status_list": { "bits": 1, "lst": "eNrbuRgAAhcBXQ" },
@@ -618,19 +664,26 @@ mod tests {
         };
         let jwt: jwt::Token<_, _, token::Signed> =
             signer.sign_jwt(jwt::Token::new(header, claims)).unwrap();
-        let response = StatusListResponse::Jwt(jwt.into());
+        let token = StatusListResponse::Jwt(jwt.into()).parse().unwrap();
         let reference = StatusClaim::new(sub, 1);
-        let error = response
+        let error = token
             .verify(&reference, 100, &Es256Verifier, &key)
             .unwrap_err();
         assert!(matches!(error.error, Error::TokenNotYetValid));
         assert_eq!(
-            response
-                .verify(&reference, 199, &Es256Verifier, &key)
-                .unwrap(),
+            token.verify(&reference, 199, &Es256Verifier, &key).unwrap(),
             0
         );
-        let error = response
+        assert_eq!(
+            token.timing(),
+            StatusListTokenTiming {
+                iat: 100.25,
+                nbf: Some(100.25),
+                exp: Some(200.0),
+                ttl: None,
+            }
+        );
+        let error = token
             .verify(&reference, 200, &Es256Verifier, &key)
             .unwrap_err();
         assert!(matches!(error.error, Error::TokenExpired(200, 200)));
@@ -664,9 +717,9 @@ mod tests {
             &signer,
         )
         .unwrap();
-        let response = StatusListResponse::Jwt(token.to_string());
+        let token = StatusListResponse::Jwt(token.to_string()).parse().unwrap();
 
-        let status = response
+        let status = token
             .verify_with_certificate(
                 &reference,
                 100,
@@ -684,7 +737,7 @@ mod tests {
             .unwrap();
         assert_eq!(status, 1);
 
-        let error = response
+        let error = token
             .verify_with_certificate(&reference, 100, &Es256Verifier, |_| -> Result<()> {
                 Err(bherror::Error::root(Error::InvalidSignerCertificate))
             })
