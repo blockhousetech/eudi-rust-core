@@ -93,6 +93,8 @@ pub struct StatusListInternal {
 /// is represented with a fixed amount of `bits`. Verifiable Credential will
 /// then also contain an exact index pointing at its status within this list.
 ///
+/// Deserialization accepts up to 16 MiB of decompressed status bytes.
+///
 /// More about Status Lists can be read [here][1], and more about its parameters
 /// [here][2].
 ///
@@ -326,19 +328,6 @@ impl StatusListInternal {
 }
 
 impl StatusList {
-    /// Builds a list from its packed, uncompressed status bytes.
-    pub(crate) fn from_bytes(
-        bits: StatusBits,
-        lst: Vec<u8>,
-        aggregation_uri: Option<UriBuf>,
-    ) -> Self {
-        Self {
-            bits,
-            lst,
-            aggregation_uri,
-        }
-    }
-
     /// Builds a list from the ZLIB-compressed bytes carried directly in a CWT.
     pub(crate) fn from_compressed(
         bits: StatusBits,
@@ -346,7 +335,11 @@ impl StatusList {
         aggregation_uri: Option<UriBuf>,
     ) -> Result<Self> {
         let lst = decompress_deflate_zlib(lst).foreign_err(|| Error::Decompression)?;
-        Ok(Self::from_bytes(bits, lst, aggregation_uri))
+        Ok(Self {
+            bits,
+            lst,
+            aggregation_uri,
+        })
     }
 
     /// Resolves a credential's wire index and reports an out-of-bounds error.

@@ -19,21 +19,19 @@
 //!
 //! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.1
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bh_jws_utils::{jwt, JwkPublic, JwtSigner, JwtVerifier, SignatureVerifier, SigningAlgorithm};
-use bherror::traits::{ForeignBoxed as _, ForeignError as _};
-use bhx5chain::JwtX5Chain;
+use bherror::traits::{ForeignBoxed as _, PropagateError as _};
+use bhx5chain::{JwtX5Chain, X5Chain};
 use iref::Uri;
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 
 use crate::{
     token,
     utils::{
-        claims::{validate_claims, validate_numeric_dates},
-        decode_and_decompress,
+        claims::{validate_claims, validate_validity_period},
         jwt::{parse_jwt_token_unverified, sign_jwt_token},
     },
-    Error, Result, StatusBits, StatusList, StatusListTokenTiming, UriBuf,
+    Error, Result, StatusList, StatusListTokenTiming, UriBuf,
 };
 
 const STATUS_LIST_TOKEN_TYP: &str = "statuslist+jwt";
@@ -42,7 +40,7 @@ const STATUS_LIST_TOKEN_TYP: &str = "statuslist+jwt";
 pub(crate) struct JwtStatusListToken {
     compact: String,
     header: StatusListTokenHeader,
-    claims: JwtClaims,
+    claims: StatusListTokenClaims,
 }
 
 impl JwtStatusListToken {
@@ -71,20 +69,14 @@ impl JwtStatusListToken {
         }
     }
 
-    /// Returns the unverified JWT `x5c` certificate bytes in wire order.
-    pub(crate) fn certificates(&self) -> Result<Vec<Vec<u8>>> {
+    /// Returns the untrusted certificate chain from the JWT `x5c` header.
+    pub(crate) fn certificate_chain(&self) -> Result<X5Chain> {
         let chain = self.header.x5c.clone().ok_or_else(|| {
             bherror::Error::root(Error::InvalidSignerCertificate).ctx("missing JWT x5c")
         })?;
         chain
-            .into_base64_ders()
-            .into_iter()
-            .map(|certificate| {
-                STANDARD
-                    .decode(certificate)
-                    .foreign_err(|| Error::InvalidSignerCertificate)
-            })
-            .collect()
+            .try_into()
+            .with_err(|| Error::InvalidSignerCertificate)
     }
 
     /// Verifies the signature and claims against the expected Status List URI.
@@ -94,7 +86,7 @@ impl JwtStatusListToken {
         public_key: &JwkPublic,
         current_time: u64,
         sub: &Uri,
-    ) -> Result<StatusList> {
+    ) -> Result<&StatusList> {
         verifier
             .verify_jwt_signature(self, public_key)
             .foreign_boxed_err(|| Error::TokenSignatureVerificationFailed)?;
@@ -106,14 +98,8 @@ impl JwtStatusListToken {
             claims.ttl,
             claims.audience_present,
         )?;
-        validate_numeric_dates(current_time, claims.iat, claims.exp, claims.nbf)?;
-        let EncodedStatusList {
-            bits,
-            lst,
-            aggregation_uri,
-        } = &claims.status_list;
-        let lst = decode_and_decompress(lst)?;
-        Ok(StatusList::from_bytes(*bits, lst, aggregation_uri.clone()))
+        validate_validity_period(current_time, claims.exp, claims.nbf)?;
+        Ok(&claims.status_list)
     }
 }
 
@@ -167,6 +153,8 @@ impl StatusListToken<token::Signed> {
     ///
     /// # Errors
     ///
+    /// Returns [`Error::InvalidTokenClaims`] if the issuer claim is missing
+    /// or is an invalid URI.
     /// If the signature fails to compute, the [`Error::TokenSigningFailed`]
     /// will be returned.
     pub fn new(
@@ -175,6 +163,14 @@ impl StatusListToken<token::Signed> {
         x5c: Option<JwtX5Chain>,
         key: &impl JwtSigner,
     ) -> Result<Self> {
+        if !claims
+            .iss
+            .as_deref()
+            .is_some_and(|iss| Uri::new(iss.as_bytes()).is_ok())
+        {
+            return Err(bherror::Error::root(Error::InvalidTokenClaims)
+                .ctx("JWT iss must be an issuer URI"));
+        }
         let alg = key.algorithm();
 
         // TODO: verify x5c leaf key is the JWT signing key
@@ -272,11 +268,19 @@ impl jwt::JoseHeader for StatusListTokenHeader {
 }
 
 /// Claims of the Status List Token in the JWT format.
+///
+/// The same claims are used to issue and parse tokens. Parsing decompresses
+/// the received status list before signature verification.
 #[derive(Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StatusListTokenClaims {
-    /// A unique identifier of the Issuer of the Status List Token.
-    pub iss: UriBuf,
+    /// The issuer identifier. The issuance constructor requires an issuer URI.
+    #[serde(
+        default,
+        deserialize_with = "optional_claim",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub iss: Option<String>,
 
     /// The URI of the Status List Token.
     ///
@@ -286,24 +290,49 @@ pub struct StatusListTokenClaims {
 
     /// The time at which the Status List Token was issued.
     ///
-    /// It is expressed in seconds since the *UNIX* epoch.
+    /// It is expressed in whole seconds since the Unix epoch.
     pub iat: u64,
 
     /// The optional expiration time of the Status List Token, after which the
     /// token is not valid anymore.
     ///
-    /// It is expressed in seconds since the *UNIX* epoch.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// It is expressed in whole seconds since the Unix epoch.
+    #[serde(
+        default,
+        deserialize_with = "optional_claim",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub exp: Option<u64>,
 
     /// The optional *time-to-live* parameter, specifying the maximum amount of
     /// time, in seconds, that the Status List Token can be cached before a
     /// fresh copy should be retrieved.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_claim",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ttl: Option<u64>,
 
     /// The Status List contained in the token.
     pub status_list: StatusList,
+
+    #[serde(default, deserialize_with = "optional_claim", skip_serializing)]
+    nbf: Option<u64>,
+    #[serde(
+        rename = "jti",
+        default,
+        deserialize_with = "optional_claim",
+        skip_serializing
+    )]
+    _jwt_id: Option<String>,
+    #[serde(
+        rename = "aud",
+        default,
+        deserialize_with = "claim_present",
+        skip_serializing
+    )]
+    audience_present: bool,
 }
 
 impl StatusListTokenClaims {
@@ -333,47 +362,23 @@ impl StatusListTokenClaims {
         status_list: StatusList,
     ) -> Self {
         Self {
-            iss,
+            iss: Some(iss.to_string()),
             sub,
             iat,
             exp,
             ttl,
             status_list,
+            nbf: None,
+            _jwt_id: None,
+            audience_present: false,
         }
     }
 }
 
-#[derive(Deserialize)]
-struct JwtClaims {
-    #[serde(default, deserialize_with = "optional_claim")]
-    iss: Option<String>,
-    sub: UriBuf,
-    iat: f64,
-    #[serde(default, deserialize_with = "optional_claim")]
-    exp: Option<f64>,
-    #[serde(default, deserialize_with = "optional_claim")]
-    nbf: Option<f64>,
-    #[serde(default, deserialize_with = "optional_claim")]
-    ttl: Option<u64>,
-    #[serde(rename = "jti", default, deserialize_with = "optional_claim")]
-    _jwt_id: Option<String>,
-    #[serde(rename = "aud", default, deserialize_with = "claim_present")]
-    audience_present: bool,
-    status_list: EncodedStatusList,
-}
-
-/// The status list as carried in the JWT claims.
+/// Deserializes a present optional claim as `T` and wraps it in `Some`.
 ///
-/// Deserializing a [`StatusList`] would decompress `lst` while parsing the
-/// unverified JWT. This struct keeps `lst` as Base64url text so the verifier
-/// can authenticate the JWT before decompressing the list.
-#[derive(Deserialize)]
-struct EncodedStatusList {
-    bits: StatusBits,
-    lst: String,
-    aggregation_uri: Option<UriBuf>,
-}
-
+/// Pair this with `#[serde(default)]` so an omitted claim becomes `None`.
+/// An explicit JSON `null` fails for the claim types that use this helper.
 fn optional_claim<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -398,7 +403,7 @@ mod tests {
     use bhx5chain::JwtX5Chain;
 
     use super::*;
-    use crate::{JwtError, StatusClaim, StatusListInternal, StatusListResponse};
+    use crate::{JwtError, StatusBits, StatusClaim, StatusListInternal, StatusListResponse};
 
     fn str_to_uri(s: &str) -> UriBuf {
         UriBuf::from_str(s).unwrap()
@@ -493,19 +498,45 @@ mod tests {
         let claims = StatusListTokenClaims::new(
             str_to_uri("http://iss"),
             str_to_uri("http://sub"),
-            100,
-            None,
+            u64::MAX - 1,
+            Some(u64::MAX),
             None,
             status_list.into(),
         );
 
-        let _token = StatusListToken::new(
+        let token = StatusListToken::new(
             claims,
             Some("kid".to_owned()),
             None,
             &DummySigner(Es256, true),
         )
         .unwrap();
+        let parsed = parse_jwt_token_unverified::<serde_json::Value>(token.as_str()).unwrap();
+        let claims = parsed.claims();
+
+        assert_eq!(claims["iss"], "http://iss");
+        assert_eq!(claims["iat"].as_u64(), Some(u64::MAX - 1));
+        assert_eq!(claims["exp"].as_u64(), Some(u64::MAX));
+        assert!(claims.get("nbf").is_none());
+    }
+
+    #[test]
+    fn rejects_signing_without_issuer() {
+        let status_list = StatusListInternal::new(StatusBits::Two, None);
+        let mut claims = StatusListTokenClaims::new(
+            str_to_uri("http://iss"),
+            str_to_uri("http://sub"),
+            100,
+            None,
+            None,
+            status_list.into(),
+        );
+        claims.iss = None;
+
+        let err = StatusListToken::new(claims, None, None, &DummySigner(Es256, true))
+            .err()
+            .unwrap();
+        assert!(matches!(err.error, Error::InvalidTokenClaims));
     }
 
     #[test]
@@ -617,6 +648,32 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_jwt_status_list_while_parsing() {
+        let claims = serde_json::json!({
+            "iss": "http://iss",
+            "sub": "http://sub",
+            "iat": 100,
+            "status_list": { "bits": 1, "lst": "!" },
+        });
+        let header = StatusListTokenHeader {
+            alg: Es256,
+            kid: None,
+            x5c: None,
+            typ: STATUS_LIST_TOKEN_TYP.into(),
+            crit: None,
+            b64: None,
+        };
+        let signed: jwt::Token<_, _, token::Signed> = DummySigner(Es256, true)
+            .sign_jwt(jwt::Token::new(header, claims))
+            .unwrap();
+        let error = StatusListResponse::Jwt(signed.into())
+            .parse()
+            .err()
+            .unwrap();
+        assert!(matches!(error.error, Error::TokenParsingFailed));
+    }
+
+    #[test]
     fn rejects_jwt_with_wrong_subject() {
         let sub = str_to_uri("http://sub");
         let sub_invalid = str_to_uri("http://sub-invalid");
@@ -645,11 +702,14 @@ mod tests {
         use serde_json::json;
 
         let sub = str_to_uri("https://example.com/statuslists/1");
+        let issued_at = 1_u64 << 53;
+        let not_before = issued_at + 1;
+        let expires_at = issued_at + 4;
         let claims = json!({
             "sub": sub.as_str(),
-            "iat": 100.25,
-            "nbf": 100.25,
-            "exp": 200,
+            "iat": issued_at,
+            "nbf": not_before,
+            "exp": expires_at,
             "status_list": { "bits": 1, "lst": "eNrbuRgAAhcBXQ" },
         });
         let signer = Es256Signer::generate("test".into()).unwrap();
@@ -667,31 +727,59 @@ mod tests {
         let token = StatusListResponse::Jwt(jwt.into()).parse().unwrap();
         let reference = StatusClaim::new(sub, 1);
         let error = token
-            .verify(&reference, 100, &Es256Verifier, &key)
+            .verify(&reference, not_before - 1, &Es256Verifier, &key)
             .unwrap_err();
         assert!(matches!(error.error, Error::TokenNotYetValid));
         assert_eq!(
-            token.verify(&reference, 199, &Es256Verifier, &key).unwrap(),
+            token
+                .verify(&reference, not_before, &Es256Verifier, &key)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            token
+                .verify(&reference, expires_at - 1, &Es256Verifier, &key)
+                .unwrap(),
             0
         );
         assert_eq!(
             token.timing(),
             StatusListTokenTiming {
-                iat: 100.25,
-                nbf: Some(100.25),
-                exp: Some(200.0),
+                iat: issued_at,
+                nbf: Some(not_before),
+                exp: Some(expires_at),
                 ttl: None,
             }
         );
         let error = token
-            .verify(&reference, 200, &Es256Verifier, &key)
+            .verify(&reference, expires_at, &Es256Verifier, &key)
             .unwrap_err();
-        assert!(matches!(error.error, Error::TokenExpired(200, 200)));
+        assert!(matches!(
+            error.error,
+            Error::TokenExpired(now, exp) if now == expires_at && exp == expires_at
+        ));
+    }
+
+    #[test]
+    fn rejects_jwt_timestamps_that_are_not_unsigned_integers() {
+        use serde_json::json;
+
+        for claim in ["iat", "exp", "nbf"] {
+            for value in [json!(-1), json!(100.25), json!(100.0)] {
+                let mut claims = json!({
+                    "sub": "https://example.com/statuslists/1",
+                    "iat": 100,
+                    "status_list": { "bits": 1, "lst": "eNrbuRgAAhcBXQ" },
+                });
+                claims[claim] = value;
+                assert!(serde_json::from_value::<StatusListTokenClaims>(claims).is_err());
+            }
+        }
     }
 
     #[test]
     fn verifies_jwt_with_signer_policy() {
-        use bh_jws_utils::{jwk_sha256_thumbprint_bytes, Es256Signer, Es256Verifier};
+        use bh_jws_utils::{Es256Signer, Es256Verifier};
         use bhx5chain::Builder;
 
         let reference = StatusClaim::new(str_to_uri("https://example.com/statuslists/1"), 0);
@@ -699,7 +787,6 @@ mod tests {
         let chain = Builder::dummy()
             .generate_x5chain(&signer.public_key_pem().unwrap(), None)
             .unwrap();
-        let fingerprint = jwk_sha256_thumbprint_bytes(signer.public_jwk().unwrap()).unwrap();
         let mut list = StatusListInternal::new(StatusBits::One, None);
         list.push(1).unwrap();
         let claims = StatusListTokenClaims::new(
@@ -724,13 +811,8 @@ mod tests {
                 &reference,
                 100,
                 &Es256Verifier,
-                |certificate| -> Result<()> {
-                    assert_eq!(certificate.chain, &chain);
-                    assert_eq!(certificate.der_certificates, chain.as_bytes().unwrap());
-                    assert_eq!(
-                        jwk_sha256_thumbprint_bytes(certificate.leaf_key.clone()).unwrap(),
-                        fingerprint
-                    );
+                |presented_chain| -> Result<()> {
+                    assert_eq!(presented_chain, &chain);
                     Ok(())
                 },
             )

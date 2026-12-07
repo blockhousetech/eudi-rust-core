@@ -18,6 +18,9 @@ CWT media-type constants in its `Accept` header. Check the response status and
 or `StatusListResponse::Cwt` from the binary `COSE_Sign1` response. If you use
 your own transport directly, call `StatusListResponse::parse` on that response.
 
+JWT lists are decompressed during parsing. CWT lists are decompressed during
+verification. Both formats are limited to 16 MiB of decompressed status bytes.
+
 [Draft `-21`][3] requires tag 18 for signed CWTs and forbids outer tag 61.
 For compatibility with [draft `-14`][4] and [RFC 8392][5], the verifier also
 accepts bare `COSE_Sign1` and tag 61 wrapping tag 18. CWT verification supports
@@ -31,25 +34,27 @@ let status = token.verify_with_certificate(
     reference,
     now,
     &Es256Verifier,
-    |signer| authorize_signer(signer.chain, signer.leaf_key, signer.der_certificates),
+    authorize_signer,
 )?;
 let timing = token.timing();
 ```
 
-The crate decodes JWT `x5c` or protected COSE `x5chain` and extracts the ES256
-leaf key. Before verifying the token signature, it passes a `SignerCertificate`
-containing the untrusted chain, leaf key, and original DER certificates in wire
-order to `authorize_signer`.
-The application establishes trust and decides whether that signer may sign
-this credential's list. If the application already has an authorized key,
-call `token.verify(reference, now, &Es256Verifier, &key)`.
+The crate reads JWT `x5c` or protected COSE `x5chain` and extracts the ES256
+leaf key. Before verifying the token signature, it passes the untrusted
+`bhx5chain::X5Chain` to `authorize_signer`. The application can use
+`verify_against_trusted_roots` to validate the chain and must authorize the
+leaf for this credential's list. If the application already has an authorized
+key, call `token.verify(reference, now, &Es256Verifier, &key)`.
 
 Both calls allow an optional `iss` claim and reject tokens carrying `aud`.
 They verify the signature, match `sub` exactly against the URI in the
-credential, and check `exp` when present. They require a finite numeric `iat`
-and a positive integer for any `ttl` claim. They also check `nbf` when present
+credential, and check `exp` when present. They require `iat` and a positive
+integer for any `ttl` claim. They also check `nbf` when present
 under the JWT and CWT rules. [Draft `-21` §8.3][6], [RFC 7519 §4.1.5][7],
 [RFC 8392 §3.1.5][8]
+
+The crate reads `iat`, `exp`, and `nbf` as unsigned integer seconds since the
+Unix epoch in both JWT and CWT.
 
 After verification, the caller can use `timing.iat` to check the token's age,
 `timing.exp` to determine when it expires, and `timing.ttl` to schedule a cache

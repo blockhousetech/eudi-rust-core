@@ -144,9 +144,9 @@
 //!
 //! // Read the verified token's timing claims for freshness and caching.
 //! let timing = token.timing();
-//! assert_eq!(timing.iat, 1000.0);
+//! assert_eq!(timing.iat, 1000);
 //! assert_eq!(timing.nbf, None);
-//! assert_eq!(timing.exp, Some(1600.0));
+//! assert_eq!(timing.exp, Some(1600));
 //! assert_eq!(timing.ttl, Some(300));
 //! ```
 //!
@@ -162,8 +162,8 @@ mod vc_claim;
 
 pub use bh_jws_utils::jwt::Error as JwtError;
 pub use client::{
-    ParsedStatusListToken, SignerCertificate, StatusListClient, StatusListResponse,
-    StatusListTokenTiming, STATUS_LIST_CWT_MEDIA_TYPE, STATUS_LIST_JWT_MEDIA_TYPE,
+    ParsedStatusListToken, StatusListClient, StatusListResponse, StatusListTokenTiming,
+    STATUS_LIST_CWT_MEDIA_TYPE, STATUS_LIST_JWT_MEDIA_TYPE,
 };
 pub use error::{Error, Result};
 pub use iref::{InvalidUri, UriBuf};

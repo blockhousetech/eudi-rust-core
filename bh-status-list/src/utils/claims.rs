@@ -43,27 +43,15 @@ pub(crate) fn validate_claims(
     Ok(())
 }
 
-pub(crate) fn validate_numeric_dates(
+pub(crate) fn validate_validity_period(
     current_time: u64,
-    iat: f64,
-    exp: Option<f64>,
-    nbf: Option<f64>,
+    exp: Option<u64>,
+    nbf: Option<u64>,
 ) -> Result<()> {
-    if [Some(iat), exp, nbf]
-        .into_iter()
-        .flatten()
-        .any(|time| !time.is_finite())
-    {
-        return Err(bherror::Error::root(Error::InvalidTokenClaims).ctx("invalid NumericDate"));
+    if let Some(exp) = exp.filter(|&exp| exp <= current_time) {
+        return Err(bherror::Error::root(Error::TokenExpired(current_time, exp)));
     }
-    let now = current_time as f64;
-    if let Some(exp) = exp.filter(|&exp| exp <= now) {
-        return Err(
-            bherror::Error::root(Error::TokenExpired(current_time, exp as u64))
-                .ctx(format!("NumericDate exp={exp}")),
-        );
-    }
-    if nbf.is_some_and(|nbf| nbf > now) {
+    if nbf.is_some_and(|nbf| nbf > current_time) {
         return Err(bherror::Error::root(Error::TokenNotYetValid));
     }
     Ok(())

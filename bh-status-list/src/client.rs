@@ -47,7 +47,8 @@ pub enum StatusListResponse {
     Cwt(Vec<u8>),
 }
 
-/// A parsed JWT or signed CWT Status List Token.
+/// A Status List Token parsed from a JWT in compact JWS format or a CWT in
+/// `COSE_Sign1` format.
 ///
 /// Verify the token with [`Self::verify`] or [`Self::verify_with_certificate`]
 /// before relying on its claims.
@@ -61,33 +62,24 @@ enum ParsedToken {
 /// Timing claims from a Status List Token.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StatusListTokenTiming {
-    /// The required issue time in seconds since the Unix epoch.
-    pub iat: f64,
-    /// The optional earliest acceptance time in seconds since the Unix epoch.
-    pub nbf: Option<f64>,
-    /// The optional expiration time in seconds since the Unix epoch.
-    pub exp: Option<f64>,
+    /// The required issue time in whole seconds since the Unix epoch.
+    pub iat: u64,
+    /// The optional earliest acceptance time in whole seconds since the Unix epoch.
+    pub nbf: Option<u64>,
+    /// The optional expiration time in whole seconds since the Unix epoch.
+    pub exp: Option<u64>,
     /// The optional cache lifetime in seconds.
     pub ttl: Option<u64>,
 }
 
-/// Certificate information passed to the signer authorization callback.
-///
-/// The certificates are untrusted when the callback receives them.
-pub struct SignerCertificate<'a> {
-    /// The parsed certificate chain, which may omit a trailing self-signed root.
-    pub chain: &'a X5Chain,
-    /// The public key extracted from the leaf certificate.
-    pub leaf_key: &'a JwkPublic,
-    /// The DER certificates in the order they were presented in the token.
-    pub der_certificates: &'a [Vec<u8>],
-}
-
 impl StatusListResponse {
-    /// Parses the token's header and claims without verifying the signature
-    /// or decompressing the status list.
+    /// Parses the token's header and claims before signature verification.
     ///
-    /// Use the returned [`ParsedStatusListToken`] to verify the token.
+    /// JWT lists are decompressed during parsing. CWT lists are decompressed
+    /// during verification. Both formats have a 16 MiB decompression limit.
+    ///
+    /// Timestamp claims must be encoded as unsigned integers in seconds since
+    /// the Unix epoch. Use the returned [`ParsedStatusListToken`] to verify the token.
     pub fn parse(self) -> crate::Result<ParsedStatusListToken> {
         let token = match self {
             Self::Jwt(token) => ParsedToken::Jwt(JwtStatusListToken::parse(token)?),
@@ -111,7 +103,8 @@ impl ParsedStatusListToken {
     /// credential's raw status code.
     ///
     /// Supply the status reference from the verified credential and Unix time
-    /// in seconds. The signature and claims are checked before decompression.
+    /// in seconds. Verification checks the signature and claims before
+    /// reading the status at the referenced index.
     ///
     /// - The token's subject `sub` “MUST be equal to the `uri` claim”. The
     ///   verifier compares it exactly against the URI in the credential,
@@ -121,7 +114,7 @@ impl ParsedStatusListToken {
     ///   [Draft -21 §8.3, expiration][exp]
     /// - When `nbf` is present, the token “MUST NOT be accepted for processing”
     ///   before that time. [RFC 7519 §4.1.5][jwt-nbf], [RFC 8392 §3.1.5][cwt-nbf]
-    /// - The verifier requires a finite numeric `iat` and a positive integer
+    /// - The verifier requires `iat` and a positive integer
     ///   for any `ttl` claim. [Draft -21 §5.1, JWT claims][jwt-claims],
     ///   [§5.2, CWT claims][cwt-claims]
     /// - A relying party with a local freshness policy
@@ -149,11 +142,15 @@ impl ParsedStatusListToken {
         public_key: &JwkPublic,
     ) -> crate::Result<u8> {
         let uri = reference.uri();
-        let list = match &self.0 {
-            ParsedToken::Jwt(token) => token.verify(verifier, public_key, current_time, uri),
-            ParsedToken::Cwt(token) => token.verify(verifier, public_key, current_time, uri),
-        }?;
-        list.status_at(reference.idx())
+        let index = reference.idx();
+        match &self.0 {
+            ParsedToken::Jwt(token) => token
+                .verify(verifier, public_key, current_time, uri)?
+                .status_at(index),
+            ParsedToken::Cwt(token) => token
+                .verify(verifier, public_key, current_time, uri)?
+                .status_at(index),
+        }
     }
 
     /// Verifies either token format using its embedded signing certificate
@@ -161,9 +158,11 @@ impl ParsedStatusListToken {
     ///
     /// The crate decodes JWT `x5c` or protected COSE `x5chain` and extracts
     /// the leaf's public key. Certificate key extraction currently supports ES256.
-    /// Before token signature verification, the callback receives a
-    /// [`SignerCertificate`]. It must establish trust and authorize the leaf
-    /// key for the credential's list.
+    /// Before token signature verification, the callback receives the
+    /// untrusted [`X5Chain`]. It must establish trust and authorize the leaf
+    /// key for the credential's list. Use
+    /// [`X5Chain::verify_against_trusted_roots`] to check the chain against
+    /// configured trust anchors.
     ///
     /// After authorization, the same verification rules as [`Self::verify`]
     /// apply. A status code of zero denotes valid status.
@@ -172,7 +171,7 @@ impl ParsedStatusListToken {
         reference: &StatusClaim,
         current_time: u64,
         verifier: &(impl SignatureVerifier + ?Sized),
-        authorize_signer: impl FnOnce(SignerCertificate<'_>) -> bherror::Result<(), E>,
+        authorize_signer: impl FnOnce(&X5Chain) -> bherror::Result<(), E>,
     ) -> crate::Result<u8> {
         let algorithm = self.algorithm();
         if algorithm != verifier.algorithm() {
@@ -182,17 +181,10 @@ impl ParsedStatusListToken {
             );
         }
 
-        let certificates = self.certificates()?;
-        let chain =
-            X5Chain::from_raw_bytes(&certificates).with_err(|| Error::InvalidSignerCertificate)?;
+        let chain = self.certificate_chain()?;
         let key = public_jwk_from_x5chain_leaf(&chain, &algorithm, None)
             .with_err(|| Error::InvalidSignerCertificate)?;
-        authorize_signer(SignerCertificate {
-            chain: &chain,
-            leaf_key: &key,
-            der_certificates: &certificates,
-        })
-        .with_err(|| Error::UnauthorizedSigner)?;
+        authorize_signer(&chain).with_err(|| Error::UnauthorizedSigner)?;
         self.verify(reference, current_time, verifier, &key)
     }
 
@@ -203,10 +195,10 @@ impl ParsedStatusListToken {
         }
     }
 
-    fn certificates(&self) -> crate::Result<Vec<Vec<u8>>> {
+    fn certificate_chain(&self) -> crate::Result<X5Chain> {
         match &self.0 {
-            ParsedToken::Jwt(token) => token.certificates(),
-            ParsedToken::Cwt(token) => token.certificates(),
+            ParsedToken::Jwt(token) => token.certificate_chain(),
+            ParsedToken::Cwt(token) => token.certificate_chain(),
         }
     }
 }

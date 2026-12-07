@@ -23,7 +23,8 @@
 use std::collections::BTreeMap;
 
 use bh_jws_utils::{JwkPublic, SignatureVerifier, SigningAlgorithm};
-use bherror::traits::{ForeignBoxed as _, ForeignError as _};
+use bherror::traits::{ForeignBoxed as _, ForeignError as _, PropagateError as _};
+use bhx5chain::X5Chain;
 use coset::{
     cbor::value::Value,
     iana::{self, CwtClaimName, EnumI64 as _},
@@ -33,7 +34,7 @@ use coset::{
 use iref::Uri;
 
 use crate::{
-    utils::claims::{validate_claims, validate_numeric_dates},
+    utils::claims::{validate_claims, validate_validity_period},
     Error, Result, StatusBits, StatusList, StatusListTokenTiming, UriBuf,
     STATUS_LIST_CWT_MEDIA_TYPE,
 };
@@ -89,7 +90,7 @@ impl CwtStatusListToken {
         self.claims.timing
     }
 
-    /// Returns the unverified `x5chain` certificate bytes in wire order.
+    /// Returns the untrusted certificate chain from protected COSE `x5chain`.
     ///
     /// [RFC 9360 §2][1] encodes a single certificate as a byte string and a
     /// chain as an array of byte strings with the leaf first. This method
@@ -97,28 +98,32 @@ impl CwtStatusListToken {
     /// authenticates. The caller authorizes the chain separately.
     ///
     /// [1]: https://www.rfc-editor.org/rfc/rfc9360.html#section-2
-    pub(crate) fn certificates(&self) -> Result<Vec<Vec<u8>>> {
+    pub(crate) fn certificate_chain(&self) -> Result<X5Chain> {
         let value =
             header_value(&self.message.protected.header, &X5CHAIN_HEADER).ok_or_else(|| {
                 bherror::Error::root(Error::InvalidSignerCertificate)
                     .ctx("missing protected COSE x5chain")
             })?;
         match value {
-            Value::Bytes(cert) => Ok(vec![cert.clone()]),
-            Value::Array(certs) if certs.len() > 1 => certs
-                .iter()
-                .map(|cert| {
-                    cert.as_bytes().cloned().ok_or_else(|| {
-                        bherror::Error::root(Error::InvalidSignerCertificate)
-                            .ctx("x5chain must contain byte strings")
+            Value::Bytes(cert) => X5Chain::from_raw_bytes(std::slice::from_ref(cert)),
+            Value::Array(certs) if certs.len() > 1 => {
+                let certificates = certs
+                    .iter()
+                    .map(|cert| {
+                        cert.as_bytes().cloned().ok_or_else(|| {
+                            bherror::Error::root(Error::InvalidSignerCertificate)
+                                .ctx("x5chain must contain byte strings")
+                        })
                     })
-                })
-                .collect(),
+                    .collect::<Result<Vec<_>>>()?;
+                X5Chain::from_raw_bytes(&certificates)
+            }
             _ => {
-                Err(bherror::Error::root(Error::InvalidSignerCertificate)
-                    .ctx("invalid COSE x5chain"))
+                return Err(bherror::Error::root(Error::InvalidSignerCertificate)
+                    .ctx("invalid COSE x5chain"));
             }
         }
+        .with_err(|| Error::InvalidSignerCertificate)
     }
 
     /// Verifies the signature and claims against the expected Status List URI.
@@ -144,12 +149,7 @@ impl CwtStatusListToken {
             claims.timing.ttl,
             claims.audience_present,
         )?;
-        validate_numeric_dates(
-            current_time,
-            claims.timing.iat,
-            claims.timing.exp,
-            claims.timing.nbf,
-        )?;
+        validate_validity_period(current_time, claims.timing.exp, claims.timing.nbf)?;
         StatusList::from_compressed(claims.bits, &claims.lst, claims.aggregation_uri.clone())
     }
 
@@ -289,14 +289,13 @@ fn parse_claims(payload: &[u8]) -> Result<CwtClaims> {
     let sub = required(claims.remove(&claim_label(CwtClaimName::Sub)), "sub").and_then(uri)?;
     let exp = claims
         .remove(&claim_label(CwtClaimName::Exp))
-        .map(numeric_date)
+        .map(unsigned)
         .transpose()?;
     let nbf = claims
         .remove(&claim_label(CwtClaimName::Nbf))
-        .map(numeric_date)
+        .map(unsigned)
         .transpose()?;
-    let iat =
-        required(claims.remove(&claim_label(CwtClaimName::Iat)), "iat").and_then(numeric_date)?;
+    let iat = required(claims.remove(&claim_label(CwtClaimName::Iat)), "iat").and_then(unsigned)?;
     if claims
         .remove(&claim_label(CwtClaimName::Cti))
         .is_some_and(|id| !id.is_bytes())
@@ -383,17 +382,9 @@ fn unsigned(value: Value) -> Result<u64> {
         .ok_or_else(|| invalid_claim("expected a CBOR unsigned integer"))
 }
 
-fn numeric_date(value: Value) -> Result<f64> {
-    match value {
-        Value::Integer(value) => Ok(i128::from(value) as f64),
-        Value::Float(value) => Ok(value),
-        _ => Err(invalid_claim("expected a NumericDate")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use bh_jws_utils::{jwk_sha256_thumbprint_bytes, Es256Signer, Es256Verifier, Signer as _};
+    use bh_jws_utils::{Es256Signer, Es256Verifier, Signer as _};
     use bhx5chain::Builder;
     use coset::{CoseSign1Builder, HeaderBuilder};
 
@@ -406,7 +397,7 @@ mod tests {
         vec![
             (2.into(), Value::Text(URI.into())),
             (4.into(), 200.into()),
-            (6.into(), Value::Float(100.25)),
+            (6.into(), 100.into()),
             (65534.into(), 300.into()),
             (
                 65533.into(),
@@ -461,7 +452,7 @@ mod tests {
         let reference = StatusClaim::new(URI.parse().unwrap(), 0);
         let typ = Value::Text(STATUS_LIST_CWT_MEDIA_TYPE.into());
         let mut claims = claims();
-        claims.push((5.into(), Value::Float(100.5)));
+        claims.push((5.into(), 101.into()));
         let encoded = token(&signer, claims, Some(typ), None)
             .to_tagged_vec()
             .unwrap();
@@ -476,9 +467,9 @@ mod tests {
         assert_eq!(
             parsed.timing(),
             StatusListTokenTiming {
-                iat: 100.25,
-                nbf: Some(100.5),
-                exp: Some(200.0),
+                iat: 100,
+                nbf: Some(101),
+                exp: Some(200),
                 ttl: Some(300),
             }
         );
@@ -551,13 +542,12 @@ mod tests {
             .generate_x5chain(&signer.public_key_pem().unwrap(), None)
             .unwrap();
         let certificates = chain.as_bytes().unwrap();
-        let fingerprint = jwk_sha256_thumbprint_bytes(signer.public_jwk().unwrap()).unwrap();
         let reference = StatusClaim::new(URI.parse().unwrap(), 0);
         let typ = Value::Text(STATUS_LIST_CWT_MEDIA_TYPE.into());
         let mut message = token(&signer, claims(), Some(typ), None);
         message.protected.header.rest.push((
             X5CHAIN_HEADER,
-            Value::Array(certificates.iter().cloned().map(Value::Bytes).collect()),
+            Value::Array(certificates.into_iter().map(Value::Bytes).collect()),
         ));
         message.signature = signer.sign(&message.tbs_data(&[])).unwrap();
         let token = StatusListResponse::Cwt(message.clone().to_tagged_vec().unwrap())
@@ -568,13 +558,8 @@ mod tests {
                 &reference,
                 100,
                 &Es256Verifier,
-                |certificate| -> Result<()> {
-                    assert_eq!(certificate.chain, &chain);
-                    assert_eq!(certificate.der_certificates, certificates);
-                    assert_eq!(
-                        jwk_sha256_thumbprint_bytes(certificate.leaf_key.clone()).unwrap(),
-                        fingerprint
-                    );
+                |presented_chain| -> Result<()> {
+                    assert_eq!(presented_chain, &chain);
                     Ok(())
                 },
             )
@@ -677,6 +662,16 @@ mod tests {
             let mut missing = claims();
             missing.retain(|(key, _)| key != &Value::from(name));
             assert!(verify(missing, 100, &uri).is_err(), "missing claim {name}");
+        }
+        for name in [4, 5, 6] {
+            for value in [Value::from(-1), Value::Float(100.25), Value::Float(100.0)] {
+                let mut invalid = claims();
+                let key = Value::from(name);
+                invalid.retain(|(claim, _)| claim != &key);
+                invalid.push((key, value));
+                let error = verify(invalid, 100, &uri).unwrap_err();
+                assert!(matches!(error.error, Error::InvalidTokenClaims));
+            }
         }
         let mut duplicate = claims();
         duplicate.push((6.into(), 101.into()));
