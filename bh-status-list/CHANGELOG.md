@@ -8,6 +8,8 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
 ### Added
 
 - Verify JWT and signed CWT status lists through a shared API that passes a
@@ -65,7 +67,8 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 - Initial version of the `bh-status-list` crate.
 
 
-[Unreleased]: <https://github.com/blockhousetech/eudi-rust-core/compare/bh-status-list/v0.3.0...HEAD>
+[Unreleased]: <https://github.com/blockhousetech/eudi-rust-core/compare/bh-status-list/v0.4.0...HEAD>
+[0.4.0]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bh-status-list/v0.4.0>
 [0.3.0]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bh-status-list/v0.3.0>
 [0.2.1]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bh-status-list/v0.2.1>
 [0.2.0]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bh-status-list/v0.2.0>

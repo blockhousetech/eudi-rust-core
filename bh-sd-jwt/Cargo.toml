@@ -13,7 +13,7 @@ repository = "https://github.com/blockhousetech/eudi-rust-core"
 [dependencies]
 base64 = "0.21.7"
 bh-jws-utils = { path = "../bh-jws-utils", version = "0.6" }
-bh-status-list = { path = "../bh-status-list", version = "0.3" }
+bh-status-list = { path = "../bh-status-list", version = "0.4" }
 bh-uri-utils = { path = "../bh-uri-utils", version = "0.1" }
 bherror = { path = "../bherror", version = "0.1" }
 bhx5chain = { path = "../bhx5chain", version = "0.3" }
