@@ -27,9 +27,8 @@
 //! multiple credentials, where each credential contains an URI to fetch a
 //! Status List and an index of its status on that list.
 //!
-//! Note: only the JSON format is currently supported for the Status List (CBOR
-//! is not supported) and the JWT format for the Status List Token (CWT is not
-//! supported).
+//! The crate issues JWT Status List Tokens and verifies JWT and signed CWT
+//! Status List Tokens.
 //!
 //! # Details
 //!
@@ -42,6 +41,20 @@
 //!
 //! The trait [`StatusListClient`] is provided to allow the user to implement
 //! their own client to fetch the Status List from a given URI.
+//!
+//! # Verification
+//!
+//! After verifying the credential, use [`StatusClaim::fetch`] with a
+//! [`StatusListClient`] to get a [`ParsedStatusListToken`], or construct a
+//! [`StatusListResponse`] from your own transport and call
+//! [`StatusListResponse::parse`]. [`ParsedStatusListToken::verify_with_certificate`] extracts the
+//! token's signing certificate chain and calls your signer authorization
+//! policy before verifying the token signature. [`ParsedStatusListToken::verify`]
+//! takes a key you already authorized.
+//! Both methods verify JWT or CWT, match the token's subject to the list URI
+//! in the credential, and return the status at the referenced index.
+//! After verification, use [`ParsedStatusListToken::timing`] to apply your
+//! freshness and caching policy.
 //!
 //! # Example
 //!
@@ -90,8 +103,8 @@
 //!             iss_uri(),
 //!             status_list_uri(),
 //!             1000,
-//!             None,
-//!             None,
+//!             Some(1600),
+//!             Some(300),
 //!             status_list.status_list().clone(),
 //!         );
 //!         let status_list_token =
@@ -120,40 +133,45 @@
 //!     1,
 //! );
 //!
-//! // Evaluate the status claim using the dummy client
-//! // and the public key of the signer.
-//! let (_, status) = tokio_test::block_on(status_claim
-//!     .evaluate(
-//!         &client,
-//!         &Es256Verifier,
-//!         &public_jwk,
-//!         1000,
-//!         &iss_uri(),
-//!     ))
+//! // Fetch and verify the status using the authorized key.
+//! let token = tokio_test::block_on(status_claim.fetch(&client)).unwrap();
+//! let status = token
+//!     .verify(&status_claim, 1000, &Es256Verifier, &public_jwk)
 //!     .unwrap();
 //!
 //! // Check the status we retrieved from the client.
 //! assert_eq!(status, 0b01);
+//!
+//! // Read the verified token's timing claims for freshness and caching.
+//! let timing = token.timing();
+//! assert_eq!(timing.iat, 1000);
+//! assert_eq!(timing.nbf, None);
+//! assert_eq!(timing.exp, Some(1600));
+//! assert_eq!(timing.ttl, Some(300));
 //! ```
 //!
-//! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-03
+//! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21
 
 pub mod client;
+mod cwt;
 mod error;
+mod jwt;
 mod status_list;
-mod status_list_token;
 mod utils;
 mod vc_claim;
 
 pub use bh_jws_utils::jwt::Error as JwtError;
-pub use client::{StatusListClient, StatusListResponse};
+pub use client::{
+    ParsedStatusListToken, StatusListClient, StatusListResponse, StatusListTokenTiming,
+    STATUS_LIST_CWT_MEDIA_TYPE, STATUS_LIST_JWT_MEDIA_TYPE,
+};
 pub use error::{Error, Result};
 pub use iref::{InvalidUri, UriBuf};
+pub use jwt::{StatusListToken, StatusListTokenClaims, StatusListTokenHeader};
 pub use status_list::{StatusBits, StatusList, StatusListInternal};
-pub use status_list_token::{StatusListToken, StatusListTokenClaims, StatusListTokenHeader};
 pub use vc_claim::StatusClaim;
 
-/// Reexporting the [`bh_jws_utils`] crate's JWT types for convenience.
+/// Reexporting the [`bh_jws_utils`] crate's JWT signing type for convenience.
 pub mod token {
-    pub use bh_jws_utils::jwt::token::{Signed, Verified};
+    pub use bh_jws_utils::jwt::token::Signed;
 }

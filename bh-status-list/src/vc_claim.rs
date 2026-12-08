@@ -13,15 +13,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use bh_jws_utils::{JwkPublic, SignatureVerifier};
 use bherror::{traits::PropagateError as _, BhError};
-use iref::Uri;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Error, Result, StatusListClient, StatusListResponse, StatusListToken, StatusListTokenClaims,
-    UriBuf,
-};
+use crate::{Error, ParsedStatusListToken, Result, StatusListClient, UriBuf};
 
 /// The contents of the `status` claim contained in the Verifiable Credential.
 ///
@@ -75,42 +70,25 @@ impl StatusClaim {
         &self.status_list.uri
     }
 
-    /// Retrieves the Status List Token from the specified URI using the given
-    /// [`StatusListClient`], then verifies the token using the provided
-    /// [`SignatureVerifier`] and returns the status of the current Verifiable
-    /// Credential along with the [`StatusListTokenClaims`].
-    pub async fn evaluate<C, E>(
-        &self,
-        client: &C,
-        verifier: &(dyn SignatureVerifier + Sync),
-        public_key: &JwkPublic,
-        current_time: u64,
-        iss: &Uri,
-    ) -> Result<(StatusListTokenClaims, u8)>
+    /// Fetches and parses the referenced JWT or signed CWT Status List Token.
+    ///
+    /// Verify the credential carrying this reference before fetching the token.
+    /// Verify the returned token before relying on its
+    /// [timing claims][ParsedStatusListToken::timing] for freshness or caching.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsuccessfulStatusFetch`] for client errors, or a token
+    /// parsing error if the response cannot be parsed.
+    pub async fn fetch<C, E>(&self, client: &C) -> Result<ParsedStatusListToken>
     where
         E: BhError,
         C: StatusListClient<Err = bherror::Error<E>>,
     {
-        let uri = self.uri();
-        let idx = self.idx() as usize;
-
-        let response = client
-            .get_status(uri)
+        client
+            .get_status(self.uri())
             .await
-            .with_err(|| Error::UnsuccessfulStatusFetch(uri.clone()))?;
-
-        let StatusListResponse::Jwt(token) = response;
-
-        let verified =
-            StatusListToken::verify(&token, verifier, public_key, current_time, iss, uri)?;
-
-        let (_, claims) = verified.into();
-
-        let status = claims
-            .status_list
-            .get(idx)
-            .ok_or_else(|| bherror::Error::root(Error::IndexOutOfBounds(idx, idx)))?;
-
-        Ok((claims, status))
+            .with_err(|| Error::UnsuccessfulStatusFetch(self.uri().clone()))?
+            .parse()
     }
 }

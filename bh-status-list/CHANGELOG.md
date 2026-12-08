@@ -8,6 +8,30 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ## [Unreleased]
 
+### Added
+
+- Verify JWT and signed CWT status lists through a shared API that passes a
+  `bhx5chain::X5Chain` to the caller's signer authorization policy.
+- Accept untagged `COSE_Sign1` and CWT tag 61 wrapping tag 18 for compatibility with earlier publishers.
+
+### Changed
+
+- `StatusClaim::fetch` returns a parsed JWT or CWT with `iat`, `nbf`, `exp`, and
+  `ttl` available for the caller's validity, freshness, and cache policy.
+- JWT issuance and verification share `StatusListTokenClaims`. Its `iss`
+  field is optional for parsing, and issuance still requires an issuer URI.
+- JWT and CWT parsing and verification use unsigned whole-second timestamps.
+- Limit JWT and CWT list decompression to 16 MiB of status bytes.
+- Validate expiration and not-before claims and reject out-of-bounds status references.
+
+### Removed
+
+- Remove issuer-bound JWT verification through `StatusListToken::verify` and
+  `StatusClaim::evaluate`, along with the `token::Verified` re-export and
+  `Error::InvalidTokenIss`. Use `ParsedStatusListToken::verify` or
+  `ParsedStatusListToken::verify_with_certificate` to verify a JWT or CWT and read
+  the referenced status.
+
 ## [0.3.0] - 2026-04-14
 
 ### Changed

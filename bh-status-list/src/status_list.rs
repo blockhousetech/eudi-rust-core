@@ -13,12 +13,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+use bherror::traits::ForeignError as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use crate::{
     utils::{
         byte_and_inner_idx, check_status_against_bits, compress_and_encode, decode_and_decompress,
+        decompress_deflate_zlib, statuses_per_byte,
     },
     Error, Result, UriBuf,
 };
@@ -90,6 +92,8 @@ pub struct StatusListInternal {
 /// It is basically an ordered list of bits, where the status of each Credential
 /// is represented with a fixed amount of `bits`. Verifiable Credential will
 /// then also contain an exact index pointing at its status within this list.
+///
+/// Deserialization accepts up to 16 MiB of decompressed status bytes.
 ///
 /// More about Status Lists can be read [here][1], and more about its parameters
 /// [here][2].
@@ -324,6 +328,33 @@ impl StatusListInternal {
 }
 
 impl StatusList {
+    /// Builds a list from the ZLIB-compressed bytes carried directly in a CWT.
+    pub(crate) fn from_compressed(
+        bits: StatusBits,
+        lst: impl AsRef<[u8]>,
+        aggregation_uri: Option<UriBuf>,
+    ) -> Result<Self> {
+        let lst = decompress_deflate_zlib(lst).foreign_err(|| Error::Decompression)?;
+        Ok(Self {
+            bits,
+            lst,
+            aggregation_uri,
+        })
+    }
+
+    /// Resolves a credential's wire index and reports an out-of-bounds error.
+    pub(crate) fn status_at(&self, index: u64) -> Result<u8> {
+        let index = usize::try_from(index)
+            .map_err(|_| bherror::Error::root(Error::IndexTooLarge(index)))?;
+        self.get(index).ok_or_else(|| {
+            let size = self
+                .lst
+                .len()
+                .saturating_mul(statuses_per_byte(self.bits).into());
+            bherror::Error::root(Error::IndexOutOfBounds(size, index))
+        })
+    }
+
     /// Gets the number of bits of each status in the list.
     pub fn bits(&self) -> StatusBits {
         self.bits

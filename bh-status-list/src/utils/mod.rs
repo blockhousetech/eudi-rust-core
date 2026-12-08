@@ -13,15 +13,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+pub(crate) mod claims;
 pub(crate) mod jwt;
 
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, DecodeError, Engine as _};
 use bherror::traits::ForeignError as _;
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 
 use crate::{Error, Result, StatusBits};
+
+const MAX_DECOMPRESSED_STATUS_LIST_BYTES: usize = 16 * 1024 * 1024;
 
 /// Compresses the given `payload` using `DEFLATE` with the `ZLIB` data format,
 /// and `base64url`-encodes the result.
@@ -53,7 +56,7 @@ fn base64_url_decode(payload: impl AsRef<[u8]>) -> std::result::Result<Vec<u8>, 
 }
 
 /// Compresses the given `payload` using `DEFLATE` with the `ZLIB` data format.
-fn compress_deflate_zlib(payload: impl AsRef<[u8]>) -> std::io::Result<Vec<u8>> {
+fn compress_deflate_zlib(payload: impl AsRef<[u8]>) -> io::Result<Vec<u8>> {
     // `Compression::best()` sets the highest possible compression level.
     let mut e = ZlibEncoder::new(Vec::new(), Compression::best());
     e.write_all(payload.as_ref())?;
@@ -62,11 +65,23 @@ fn compress_deflate_zlib(payload: impl AsRef<[u8]>) -> std::io::Result<Vec<u8>> 
 }
 
 /// Decompresses the given `payload` that was compressed using `DEFLATE` with
-/// the `ZLIB` data format.
-fn decompress_deflate_zlib(payload: impl AsRef<[u8]>) -> std::io::Result<Vec<u8>> {
-    let mut d = ZlibDecoder::new(payload.as_ref());
+/// the `ZLIB` data format, with a 16 MiB limit on decompressed output.
+pub(crate) fn decompress_deflate_zlib(payload: impl AsRef<[u8]>) -> io::Result<Vec<u8>> {
+    let mut decoder = ZlibDecoder::new(payload.as_ref());
     let mut decompressed = Vec::new();
-    d.read_to_end(&mut decompressed)?;
+    let bytes_read = decoder
+        .by_ref()
+        .take(MAX_DECOMPRESSED_STATUS_LIST_BYTES as u64)
+        .read_to_end(&mut decompressed)?;
+
+    // At the limit, probe for another byte instead of returning a partial list.
+    if bytes_read == MAX_DECOMPRESSED_STATUS_LIST_BYTES && decoder.read(&mut [0])? > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("status list exceeds the {MAX_DECOMPRESSED_STATUS_LIST_BYTES}-byte decompression limit"),
+        ));
+    }
+
     Ok(decompressed)
 }
 
@@ -176,5 +191,20 @@ pub(crate) mod tests {
 
         assert_eq!(decoded, compressed);
         assert_eq!(decompressed, payload);
+    }
+
+    #[test]
+    fn limits_decompressed_status_list_size() {
+        let payload = vec![0; MAX_DECOMPRESSED_STATUS_LIST_BYTES + 1];
+        let at_limit =
+            compress_deflate_zlib(&payload[..MAX_DECOMPRESSED_STATUS_LIST_BYTES]).unwrap();
+        let above_limit = compress_deflate_zlib(&payload).unwrap();
+
+        assert_eq!(
+            decompress_deflate_zlib(at_limit).unwrap().len(),
+            MAX_DECOMPRESSED_STATUS_LIST_BYTES
+        );
+        let error = decompress_deflate_zlib(above_limit).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

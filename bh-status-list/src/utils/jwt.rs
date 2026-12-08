@@ -13,8 +13,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use bh_jws_utils::{jwt, JwkPublic, JwtSigner, JwtVerifier};
+use bh_jws_utils::{jwt, JwtSigner};
 use bherror::traits::{ForeignBoxed as _, ForeignError as _};
+use serde::de::DeserializeOwned;
 
 use crate::{token, Error, Result, StatusListTokenClaims, StatusListTokenHeader};
 
@@ -38,29 +39,8 @@ pub(crate) fn sign_jwt_token(
 /// # Errors
 /// The function returns [`Error::TokenParsingFailed`] if it is unable to parse
 /// the JWT token.
-pub(crate) fn parse_jwt_token_unverified(
+pub(crate) fn parse_jwt_token_unverified<C: DeserializeOwned>(
     token: &str,
-) -> Result<jwt::Token<StatusListTokenHeader, StatusListTokenClaims, jwt::token::Unverified<'_>>> {
+) -> Result<jwt::Token<StatusListTokenHeader, C, jwt::token::Unverified<'_>>> {
     jwt::Token::parse_unverified(token).foreign_err(|| Error::TokenParsingFailed)
-}
-
-/// Verifies the signature of the given JWT `token`.
-///
-/// # Errors
-/// The function returns the following errors:
-/// - [`Error::TokenParsingFailed`] if it is unable to parse the JWT token,
-/// - [`Error::TokenSignatureVerificationFailed`] if the signature of the JWT
-///   token is invalid.
-pub(crate) fn verify_jwt_token(
-    token: &str,
-    verifier: &(impl JwtVerifier + ?Sized),
-    public_key: &JwkPublic,
-) -> Result<jwt::Token<StatusListTokenHeader, StatusListTokenClaims, token::Verified>> {
-    let unverified_token = parse_jwt_token_unverified(token)?;
-
-    // Verify the JWT signature.
-
-    verifier
-        .verify_jwt_signature(unverified_token, public_key)
-        .foreign_boxed_err(|| Error::TokenSignatureVerificationFailed)
 }
