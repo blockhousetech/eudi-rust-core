@@ -15,9 +15,12 @@
 
 //! Retrieval and verification of mdoc identifier lists defined in ISO/IEC DIS 18013-5:2025.
 //!
-//! Use [`Verifier::verify_with_identifier_lists`][crate::Verifier::verify_with_identifier_lists]
-//! to check revocation after validating the presentation. Supply an [`IdentifierListClient`]
-//! or use [`HttpsIdentifierListClient`] with a URL policy for the issuers you accept.
+//! Use [`Verifier::verify_identifier_list_references`][crate::Verifier::verify_identifier_list_references]
+//! to authenticate a presentation and obtain its list references. Fetch a token with
+//! [`VerifiedIdentifierListReference::fetch`] or parse one from your cache with
+//! [`ParsedIdentifierListToken::parse`], then verify it for the authenticated reference.
+//! [`Verifier::verify_with_identifier_lists`][crate::Verifier::verify_with_identifier_lists]
+//! performs the complete check in one call.
 
 mod client;
 mod token;
@@ -29,12 +32,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{MdocError, Result};
 
-pub use client::{HttpsIdentifierListClient, IdentifierListClient};
+pub use client::IdentifierListClient;
+pub use token::{CwtNumericDate, IdentifierListTokenTiming, ParsedIdentifierListToken};
 
 /// HTTP media type and protected COSE type for identifier-list tokens.
 pub const IDENTIFIER_LIST_MEDIA_TYPE: &str = "application/identifierlist+cwt";
 
-/// The issuer-signed MSO reference to a credential's identifier list.
+/// The wire representation of an MSO's identifier-list reference.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentifierListReference {
     id: ByteString,
@@ -59,26 +63,65 @@ impl IdentifierListReference {
     pub fn certificate(&self) -> Option<&[u8]> {
         self.certificate.as_ref().map(|cert| cert.0.as_slice())
     }
+}
 
-    pub(crate) fn trust_point(&self, issuer: Option<X509>) -> Result<X509> {
-        match self.certificate() {
-            Some(der) => token::parse_certificate(der),
+/// An identifier-list reference from a verified mdoc presentation.
+///
+/// The reference carries the list signer trust point and the verifier's client ID.
+#[derive(Clone, Debug)]
+pub struct VerifiedIdentifierListReference {
+    reference: IdentifierListReference,
+    trust_point: X509,
+    audience: String,
+}
+
+impl VerifiedIdentifierListReference {
+    pub(crate) fn new(
+        reference: IdentifierListReference,
+        issuer: Option<X509>,
+        audience: &str,
+    ) -> Result<Self> {
+        let trust_point = match reference.certificate() {
+            Some(der) => token::parse_certificate(der)?,
             None => issuer.ok_or_else(|| {
                 bherror::Error::root(MdocError::IdentifierList)
                     .ctx("No issuing CA on the validated document signer path")
-            }),
-        }
+            })?,
+        };
+        Ok(Self {
+            reference,
+            trust_point,
+            audience: audience.to_owned(),
+        })
     }
 
-    pub(crate) async fn evaluate(
+    /// Returns the reference from the authenticated MSO.
+    pub fn reference(&self) -> &IdentifierListReference {
+        &self.reference
+    }
+
+    /// Fetches and parses a list token from the URI in the authenticated MSO.
+    ///
+    /// Call [`ParsedIdentifierListToken::verify_with_certificate`] to check revocation.
+    pub async fn fetch(
         &self,
         client: &impl IdentifierListClient,
-        trust_point: &X509,
+    ) -> Result<ParsedIdentifierListToken> {
+        let bytes = client.get(self.reference.uri()).await?;
+        ParsedIdentifierListToken::parse(&bytes)
+    }
+
+    /// Fetches and verifies the list, then returns the credential's revocation status.
+    ///
+    /// Supply the current Unix time in seconds.
+    pub async fn evaluate(
+        &self,
+        client: &impl IdentifierListClient,
         current_time: u64,
-        audience: &str,
     ) -> Result<IdentifierListStatus> {
-        let bytes = client.get(self.uri()).await?;
-        token::verify(&bytes, self, trust_point, current_time, audience)
+        self.fetch(client)
+            .await?
+            .verify_with_certificate(self, current_time)
     }
 }
 
