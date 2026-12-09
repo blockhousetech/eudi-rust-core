@@ -51,11 +51,15 @@ const EXPIRATION: Label = Label::Int(4);
 const NOT_BEFORE: Label = Label::Int(5);
 const ISSUED_AT: Label = Label::Int(6);
 const TOKEN_ID: Label = Label::Int(7);
+// ISO/IEC DIS 18013-5:2025 §12.3.6.4 assigns this label to the IdentifierList claim.
 const IDENTIFIER_LIST: Label = Label::Int(65530);
 const STATUS_LIST: Label = Label::Int(65533);
 const TTL: Label = Label::Int(65534);
 
 /// An identifier-list token parsed from a binary CWT.
+///
+/// ISO/IEC DIS 18013-5:2025 §12.3.6.3 defines the signed CWT requirements.
+/// Section 12.3.6.4 defines the `IdentifierList` claim.
 ///
 /// Verify it against an authenticated mdoc reference before relying on its contents.
 pub struct ParsedIdentifierListToken {
@@ -66,6 +70,8 @@ pub struct ParsedIdentifierListToken {
 }
 
 /// Timing claims from an identifier-list CWT.
+///
+/// ISO/IEC DIS 18013-5:2025 §12.3.6.3 requires `exp` and allows `ttl`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IdentifierListTokenTiming {
     /// The time the token was issued.
@@ -79,6 +85,10 @@ pub struct IdentifierListTokenTiming {
 }
 
 /// A CWT timestamp in seconds since the Unix epoch.
+///
+/// The `NumericDate` encoding is defined in [RFC 8392 §2].
+///
+/// [RFC 8392 §2]: https://www.rfc-editor.org/rfc/rfc8392.html#section-2
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CwtNumericDate {
     /// A timestamp encoded as a CBOR integer.
@@ -89,6 +99,9 @@ pub enum CwtNumericDate {
 
 impl ParsedIdentifierListToken {
     /// Parses the header and claims of a binary `COSE_Sign1` identifier-list token.
+    ///
+    /// ISO/IEC DIS 18013-5:2025 §§12.3.6.3 and 12.3.6.4 define the envelope
+    /// requirements and the list claim.
     ///
     /// Accepts tag 18, a bare envelope, and tag 61 wrapping tag 18.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -115,10 +128,11 @@ impl ParsedIdentifierListToken {
 
     /// Verifies the token for a previously authenticated mdoc and checks its revocation status.
     ///
-    /// The protected certificate chain must validate against the trust point designated by the
-    /// verified reference. Verification checks the signature, exact URI, any audience claim,
-    /// and validity at the supplied Unix time in seconds. Use [`Self::timing`] to apply
-    /// additional freshness and cache policies.
+    /// ISO/IEC DIS 18013-5:2025 §12.3.6.2 defines the trust point for the protected
+    /// certificate chain. Sections 12.3.6.3 and 12.3.6.4 define the signed token
+    /// and the revocation lookup. Verification checks the signature, exact URI,
+    /// any audience claim, and validity at the supplied Unix time in seconds.
+    /// Use [`Self::timing`] to apply additional freshness and cache policies.
     pub fn verify_with_certificate(
         &self,
         reference: &VerifiedIdentifierListReference,
@@ -277,7 +291,8 @@ fn parse_chain(value: &Value, trust_point: &X509) -> Result<bhx5chain::X5Chain> 
         _ => return Err(invalid("Invalid x5chain encoding")),
     };
 
-    // The top as supplied matters here. X5Chain can omit a trailing self-signed root.
+    // ISO/IEC DIS 18013-5:2025 §12.3.6.2 requires the trust point to sign the last
+    // certificate as supplied. X5Chain::new can omit a trailing self-signed root.
     let top = certificates.last().expect("nonempty certificate list");
     let anchor_key = trust_point
         .public_key()
@@ -372,6 +387,7 @@ fn verify_signature(
     signature: &[u8],
     data: &[u8],
 ) -> Result<bool> {
+    // ISO/IEC DIS 18013-5:2025 §12.3.6.3 specifies the permitted algorithm and curve pairs.
     if algorithm == Algorithm::EdDSA {
         if !matches!(key.id(), Id::ED25519 | Id::ED448) {
             return Err(invalid("Unsupported curve for EdDSA"));
