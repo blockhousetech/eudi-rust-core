@@ -15,6 +15,10 @@ documentation][4].
 
 ## Verifying identifier lists
 
+ISO/IEC DIS 18013-5:2025 §12.3.6.2 covers the MSO reference and its trust point,
+§12.3.6.3 covers the signed token, and §12.3.6.4 covers the list format and
+revocation lookup. Annex D.6 provides examples. [ISO catalogue][6]
+
 For mdocs with an identifier-list reference, `Verifier::verify_with_identifier_lists`
 authenticates the presentation, fetches the list, and returns a revocation
 status for each document. Supply your own `IdentifierListClient` to retrieve
@@ -50,3 +54,4 @@ Version 3</a>. </sup>
 [3]: https://openid.net/sg/openid4vc/specifications/
 [4]: https://docs.rs/bhmdoc
 [5]: https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-12.html#section-8.3
+[6]: https://www.iso.org/standard/91081.html

@@ -244,6 +244,8 @@ impl IssuerAuth {
     }
 
     /// Gets the MSO's identifier-list reference, if present.
+    ///
+    /// ISO/IEC DIS 18013-5:2025 §12.3.6.4 defines this `IdentifierListInfo` structure.
     pub fn identifier_list(&self) -> Result<Option<IdentifierListReference>> {
         self.mso()?
             .status
@@ -412,12 +414,7 @@ pub struct MobileSecurityObject {
     doc_type: DocType,
     validity_info: ValidityInfo,
 
-    /// The information on where to read the status of this credential.
-    ///
-    /// It is in accordance with the _Section 6.3.2._ of [Token Status List
-    /// (TSL)][1].
-    ///
-    /// [1]: <https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-15.html>
+    /// The optional revocation reference described in ISO/IEC DIS 18013-5:2025 §12.3.6.2.
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<MsoStatus>,
 }
