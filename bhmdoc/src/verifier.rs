@@ -22,7 +22,10 @@ use openssl::x509::X509;
 use rand::Rng;
 
 use crate::{
-    identifier_list::{IdentifierListClient, IdentifierListReference, IdentifierListStatus},
+    identifier_list::{
+        IdentifierListClient, IdentifierListReference, IdentifierListStatus,
+        VerifiedIdentifierListReference,
+    },
     models::{
         data_retrieval::{common::DocType, device_retrieval::response::Document, Claims},
         DeviceResponse,
@@ -63,6 +66,16 @@ pub struct VerifiedIdentifierListClaims {
     pub identifier_list: Option<IdentifierListReference>,
     /// Result of evaluating the document's identifier-list reference.
     pub identifier_list_status: IdentifierListStatus,
+}
+
+/// The verified claims of one document and its authenticated identifier-list reference.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct VerifiedClaimsWithIdentifierList {
+    /// The verified mdoc claims.
+    pub claims: VerifiedClaims,
+    /// The identifier-list reference, if present in the authenticated MSO.
+    pub identifier_list: Option<VerifiedIdentifierListReference>,
 }
 
 impl Verifier {
@@ -151,45 +164,71 @@ impl Verifier {
         get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
         client: &impl IdentifierListClient,
     ) -> Result<Vec<VerifiedIdentifierListClaims>> {
-        let documents = self.verify_documents(
+        let documents = self.verify_identifier_list_references(
             device_response,
             current_time,
             jwk_public,
-            Some(trust),
+            trust,
             get_signature_verifier,
         )?;
-        let documents = documents
-            .into_iter()
-            .map(|(document, issuer)| {
-                let reference = document
-                    .identifier_list()?
-                    .map(|reference| {
-                        let trust_point = reference.trust_point(issuer)?;
-                        Ok((reference, trust_point))
-                    })
-                    .transpose()?;
-                Ok((document_into_claims(document)?, reference))
-            })
-            .collect::<Result<Vec<_>>>()?;
 
         let mut results = Vec::with_capacity(documents.len());
-        for (claims, reference) in documents {
-            let (identifier_list_status, identifier_list) = match reference {
-                Some((reference, trust_point)) => {
-                    let status = reference
-                        .evaluate(client, &trust_point, current_time, &self.client_id)
-                        .await?;
-                    (status, Some(reference))
+        for document in documents {
+            let (identifier_list_status, identifier_list) = match document.identifier_list {
+                Some(reference) => {
+                    let status = reference.evaluate(client, current_time).await?;
+                    (status, Some(reference.reference().clone()))
                 }
                 None => (IdentifierListStatus::NoIdentifierList, None),
             };
             results.push(VerifiedIdentifierListClaims {
-                claims,
+                claims: document.claims,
                 identifier_list,
                 identifier_list_status,
             });
         }
         Ok(results)
+    }
+
+    /// Verifies the presented mdocs and returns their authenticated identifier-list references.
+    ///
+    /// Use [`VerifiedIdentifierListReference::fetch`] to retrieve a list, or verify a cached
+    /// token with [`ParsedIdentifierListToken::verify_with_certificate`].
+    ///
+    /// The arguments for presentation verification are the same as for [`Self::verify`].
+    /// Issuer trust is required to establish authorization for the identifier-list signer.
+    ///
+    /// [`ParsedIdentifierListToken::verify_with_certificate`]:
+    ///     crate::identifier_list::ParsedIdentifierListToken::verify_with_certificate
+    pub fn verify_identifier_list_references<'a>(
+        self,
+        device_response: DeviceResponse,
+        current_time: u64,
+        jwk_public: Option<&JwkPublic>,
+        trust: &X509Trust,
+        get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
+    ) -> Result<Vec<VerifiedClaimsWithIdentifierList>> {
+        self.verify_documents(
+            device_response,
+            current_time,
+            jwk_public,
+            Some(trust),
+            get_signature_verifier,
+        )?
+        .into_iter()
+        .map(|(document, issuer)| {
+            let identifier_list = document
+                .identifier_list()?
+                .map(|reference| {
+                    VerifiedIdentifierListReference::new(reference, issuer, &self.client_id)
+                })
+                .transpose()?;
+            Ok(VerifiedClaimsWithIdentifierList {
+                claims: document_into_claims(document)?,
+                identifier_list,
+            })
+        })
+        .collect()
     }
 
     fn verify_documents<'a>(

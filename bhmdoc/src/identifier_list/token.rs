@@ -13,7 +13,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use bh_status_list::UriBuf;
 use bherror::traits::{ForeignError as _, PropagateError as _};
@@ -36,7 +39,7 @@ use openssl::{
     x509::{X509VerifyResult, X509},
 };
 
-use super::{IdentifierListReference, IdentifierListStatus, IDENTIFIER_LIST_MEDIA_TYPE};
+use super::{IdentifierListStatus, VerifiedIdentifierListReference, IDENTIFIER_LIST_MEDIA_TYPE};
 use crate::{MdocError, Result};
 
 const CWT_TYPE: Label = Label::Int(16);
@@ -52,37 +55,103 @@ const IDENTIFIER_LIST: Label = Label::Int(65530);
 const STATUS_LIST: Label = Label::Int(65533);
 const TTL: Label = Label::Int(65534);
 
-pub(super) fn verify(
-    bytes: &[u8],
-    reference: &IdentifierListReference,
-    trust_point: &X509,
-    current_time: u64,
-    audience: &str,
-) -> Result<IdentifierListStatus> {
-    let (token, algorithm, chain_value) = parse_token(bytes)?;
-    let chain = parse_chain(chain_value, trust_point)?;
-    check_signing_usage(chain.leaf_certificate())?;
-    let key = chain
-        .leaf_certificate_key()
-        .with_err(|| MdocError::IdentifierList)?;
-    token.verify_signature(&[], |signature, data| {
-        if verify_signature(algorithm, &key, signature, data)? {
-            Ok(())
-        } else {
-            Err(invalid("Invalid COSE signature"))
-        }
-    })?;
+/// An identifier-list token parsed from a binary CWT.
+///
+/// Verify it against an authenticated mdoc reference before relying on its contents.
+pub struct ParsedIdentifierListToken {
+    token: CoseSign1,
+    algorithm: Algorithm,
+    chain: Value,
+    claims: Claims,
+}
 
-    let payload = token
-        .payload
-        .as_deref()
-        .expect("parse_token requires a payload");
-    let revoked = verify_claims(payload, reference, current_time, audience)?;
-    Ok(if revoked {
-        IdentifierListStatus::Revoked
-    } else {
-        IdentifierListStatus::NotRevoked
-    })
+/// Timing claims from an identifier-list CWT.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdentifierListTokenTiming {
+    /// The time the token was issued.
+    pub iat: CwtNumericDate,
+    /// The earliest time the token may be accepted, if supplied.
+    pub nbf: Option<CwtNumericDate>,
+    /// The time at which the token expires.
+    pub exp: CwtNumericDate,
+    /// The maximum cache lifetime in seconds, if supplied.
+    pub ttl: Option<u64>,
+}
+
+/// A CWT timestamp in seconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CwtNumericDate {
+    /// A timestamp encoded as a CBOR integer.
+    Integer(i128),
+    /// A timestamp encoded as a finite CBOR floating-point value.
+    Float(f64),
+}
+
+impl ParsedIdentifierListToken {
+    /// Parses the header and claims of a binary `COSE_Sign1` identifier-list token.
+    ///
+    /// Accepts tag 18, a bare envelope, and tag 61 wrapping tag 18.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let (token, algorithm, chain) = parse_token(bytes)?;
+        let payload = token
+            .payload
+            .as_deref()
+            .expect("parse_token requires a payload");
+        let claims = Claims::parse(payload)?;
+        Ok(Self {
+            token,
+            algorithm,
+            chain,
+            claims,
+        })
+    }
+
+    /// Returns the parsed timestamp and cache lifetime claims.
+    ///
+    /// Use these values only after successful verification.
+    pub fn timing(&self) -> IdentifierListTokenTiming {
+        self.claims.timing
+    }
+
+    /// Verifies the token for a previously authenticated mdoc and checks its revocation status.
+    ///
+    /// The protected certificate chain must validate against the trust point designated by the
+    /// verified reference. Verification checks the signature, exact URI, any audience claim,
+    /// and validity at the supplied Unix time in seconds. Use [`Self::timing`] to apply
+    /// additional freshness and cache policies.
+    pub fn verify_with_certificate(
+        &self,
+        reference: &VerifiedIdentifierListReference,
+        current_time: u64,
+    ) -> Result<IdentifierListStatus> {
+        let chain = parse_chain(&self.chain, &reference.trust_point)?;
+        check_signing_usage(chain.leaf_certificate())?;
+        let key = chain
+            .leaf_certificate_key()
+            .with_err(|| MdocError::IdentifierList)?;
+        self.token.verify_signature(&[], |signature, data| {
+            if verify_signature(self.algorithm, &key, signature, data)? {
+                Ok(())
+            } else {
+                Err(invalid("Invalid COSE signature"))
+            }
+        })?;
+
+        self.claims.verify(reference, current_time)?;
+        let revoked = self.claims.identifiers.contains(reference.reference().id());
+        Ok(if revoked {
+            IdentifierListStatus::Revoked
+        } else {
+            IdentifierListStatus::NotRevoked
+        })
+    }
+}
+
+struct Claims {
+    subject: String,
+    audiences: Option<Vec<String>>,
+    timing: IdentifierListTokenTiming,
+    identifiers: BTreeSet<Vec<u8>>,
 }
 
 fn parse_token(bytes: &[u8]) -> Result<(CoseSign1, Algorithm, Value)> {
@@ -193,16 +262,16 @@ pub(super) fn parse_certificate(bytes: &[u8]) -> Result<X509> {
     Ok(certificate)
 }
 
-fn parse_chain(value: Value, trust_point: &X509) -> Result<bhx5chain::X5Chain> {
+fn parse_chain(value: &Value, trust_point: &X509) -> Result<bhx5chain::X5Chain> {
     let certificates = match value {
-        Value::Bytes(bytes) => vec![parse_certificate(&bytes)?],
+        Value::Bytes(bytes) => vec![parse_certificate(bytes)?],
         Value::Array(values) if values.len() >= 2 => values
-            .into_iter()
+            .iter()
             .map(|value| {
                 value
-                    .into_bytes()
-                    .map_err(|_| invalid("x5chain entries must be DER byte strings"))
-                    .and_then(|bytes| parse_certificate(&bytes))
+                    .as_bytes()
+                    .ok_or_else(|| invalid("x5chain entries must be DER byte strings"))
+                    .and_then(|bytes| parse_certificate(bytes))
             })
             .collect::<Result<Vec<_>>>()?,
         _ => return Err(invalid("Invalid x5chain encoding")),
@@ -340,71 +409,100 @@ fn verify_signature(
         .foreign_err(|| MdocError::IdentifierList)
 }
 
-fn verify_claims(
-    payload: &[u8],
-    reference: &IdentifierListReference,
-    current_time: u64,
-    audience: &str,
-) -> Result<bool> {
-    let mut claims = label_map(decode(payload)?)?;
-    if claims.get(&SUBJECT).and_then(Value::as_text) != Some(reference.uri().as_str()) {
-        return Err(invalid("CWT subject must equal the URI in the MSO"));
-    }
-    if claims
-        .get(&ISSUER)
-        .is_some_and(|issuer| string_or_uri(issuer).is_none())
-    {
-        return Err(invalid("Invalid CWT issuer"));
-    }
-    if let Some(claim) = claims.get(&AUDIENCE) {
-        let matches = match claim {
-            Value::Array(values) => {
-                let mut includes_client = false;
-                for value in values {
-                    let value =
-                        string_or_uri(value).ok_or_else(|| invalid("Invalid CWT audience"))?;
-                    includes_client |= value == audience;
-                }
-                includes_client
-            }
-            value => string_or_uri(value) == Some(audience),
+impl Claims {
+    fn parse(payload: &[u8]) -> Result<Self> {
+        let mut claims = label_map(decode(payload)?)?;
+        let subject = claims
+            .remove(&SUBJECT)
+            .and_then(|value| value.into_text().ok())
+            .ok_or_else(|| invalid("Missing or invalid CWT subject"))?;
+        if claims
+            .get(&ISSUER)
+            .is_some_and(|issuer| string_or_uri(issuer).is_none())
+        {
+            return Err(invalid("Invalid CWT issuer"));
+        }
+        let audiences = claims.get(&AUDIENCE).map(parse_audiences).transpose()?;
+        if claims
+            .get(&TOKEN_ID)
+            .is_some_and(|id| id.as_bytes().is_none())
+        {
+            return Err(invalid("Invalid CWT token identifier"));
+        }
+        let timing = IdentifierListTokenTiming {
+            iat: CwtNumericDate::parse(claims.get(&ISSUED_AT))?,
+            exp: CwtNumericDate::parse(claims.get(&EXPIRATION))?,
+            nbf: claims
+                .get(&NOT_BEFORE)
+                .map(|value| CwtNumericDate::parse(Some(value)))
+                .transpose()?,
+            ttl: claims.get(&TTL).map(parse_ttl).transpose()?,
         };
-        if !matches {
+        if claims.contains_key(&STATUS_LIST) {
+            return Err(invalid("The bit-index status-list claim is forbidden"));
+        }
+        let list = claims
+            .remove(&IDENTIFIER_LIST)
+            .ok_or_else(|| invalid("Missing identifier-list claim"))?;
+        Ok(Self {
+            subject,
+            audiences,
+            timing,
+            identifiers: parse_identifiers(list)?,
+        })
+    }
+
+    fn verify(&self, reference: &VerifiedIdentifierListReference, now: u64) -> Result<()> {
+        if self.subject != reference.reference().uri().as_str() {
+            return Err(invalid("CWT subject must equal the URI in the MSO"));
+        }
+        if self
+            .audiences
+            .as_ref()
+            .is_some_and(|values| !values.contains(&reference.audience))
+        {
             return Err(invalid(
                 "CWT audience must include the verifier's client ID",
             ));
         }
-    }
-    if claims
-        .get(&TOKEN_ID)
-        .is_some_and(|id| id.as_bytes().is_none())
-    {
-        return Err(invalid("Invalid CWT token identifier"));
-    }
-    numeric_date(claims.get(&ISSUED_AT), current_time)?;
-    if numeric_date(claims.get(&EXPIRATION), current_time)? != Ordering::Greater {
-        return Err(invalid("Identifier list has expired"));
-    }
-    if let Some(nbf) = claims.get(&NOT_BEFORE) {
-        if numeric_date(Some(nbf), current_time)? == Ordering::Greater {
+        if self.timing.exp.cmp_seconds(now) != Ordering::Greater {
+            return Err(invalid("Identifier list has expired"));
+        }
+        if self
+            .timing
+            .nbf
+            .is_some_and(|nbf| nbf.cmp_seconds(now) == Ordering::Greater)
+        {
             return Err(invalid("Identifier list is not yet valid"));
         }
+        Ok(())
     }
-    if let Some(ttl) = claims.get(&TTL) {
-        if !matches!(
-            ttl.as_integer().and_then(|n| u64::try_from(n).ok()),
-            Some(1..)
-        ) {
-            return Err(invalid("CWT ttl must be a positive unsigned integer"));
-        }
-    }
-    if claims.contains_key(&STATUS_LIST) {
-        return Err(invalid("The bit-index status-list claim is forbidden"));
-    }
-    let list = claims
-        .remove(&IDENTIFIER_LIST)
-        .ok_or_else(|| invalid("Missing identifier-list claim"))?;
+}
 
+fn parse_audiences(value: &Value) -> Result<Vec<String>> {
+    let values = match value {
+        Value::Array(values) => values.as_slice(),
+        value => std::slice::from_ref(value),
+    };
+    values
+        .iter()
+        .map(|value| {
+            string_or_uri(value)
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("Invalid CWT audience"))
+        })
+        .collect()
+}
+
+fn parse_ttl(value: &Value) -> Result<u64> {
+    value
+        .as_integer()
+        .and_then(|n| u64::try_from(n).ok())
+        .filter(|&ttl| ttl > 0)
+        .ok_or_else(|| invalid("CWT ttl must be a positive unsigned integer"))
+}
+
+fn parse_identifiers(list: Value) -> Result<BTreeSet<Vec<u8>>> {
     let mut list = unique_map(list, |key| {
         key.into_text()
             .map_err(|_| invalid("Identifier-list field names must be text"))
@@ -415,28 +513,31 @@ fn verify_claims(
             .and_then(|uri| uri.parse::<UriBuf>().ok())
             .ok_or_else(|| invalid("Invalid aggregation_uri"))?;
     }
-    let identifiers = list
+    let entries = list
         .remove("identifiers")
-        .ok_or_else(|| invalid("Missing identifiers map"))?;
-    let identifiers = unique_map(identifiers, |key| {
-        key.into_bytes()
-            .map_err(|_| invalid("Identifiers must be byte strings"))
-    })?;
+        .and_then(|value| value.into_map().ok())
+        .ok_or_else(|| invalid("Missing or invalid identifiers map"))?;
 
-    for info in identifiers.values() {
+    let mut identifiers = BTreeSet::new();
+    for (id, info) in entries {
+        let id = id
+            .into_bytes()
+            .map_err(|_| invalid("Identifiers must be byte strings"))?;
+        if !identifiers.insert(id) {
+            return Err(invalid("Duplicate identifier"));
+        }
         let entries = info
-            .as_map()
-            .ok_or_else(|| invalid("IdentifierInfo must be a map"))?;
-        let mut keys = std::collections::BTreeSet::new();
+            .into_map()
+            .map_err(|_| invalid("IdentifierInfo must be a map"))?;
+        let mut keys = BTreeSet::new();
         for (key, _) in entries {
-            let key =
-                Label::from_cbor_value(key.clone()).foreign_err(|| MdocError::IdentifierList)?;
+            let key = Label::from_cbor_value(key).foreign_err(|| MdocError::IdentifierList)?;
             if !keys.insert(key) {
                 return Err(invalid("Duplicate IdentifierInfo key"));
             }
         }
     }
-    Ok(identifiers.contains_key(reference.id()))
+    Ok(identifiers)
 }
 
 fn string_or_uri(value: &Value) -> Option<&str> {
@@ -444,13 +545,23 @@ fn string_or_uri(value: &Value) -> Option<&str> {
     (!value.contains(':') || value.parse::<UriBuf>().is_ok()).then_some(value)
 }
 
-fn numeric_date(value: Option<&Value>, now: u64) -> Result<Ordering> {
-    match value {
-        Some(Value::Integer(value)) => Ok(i128::from(*value).cmp(&i128::from(now))),
-        Some(Value::Float(value)) if value.is_finite() => Ok((*value as i128)
-            .cmp(&i128::from(now))
-            .then_with(|| value.fract().total_cmp(&0.0))),
-        _ => Err(invalid("Missing or invalid CWT timestamp")),
+impl CwtNumericDate {
+    fn parse(value: Option<&Value>) -> Result<Self> {
+        match value {
+            Some(Value::Integer(value)) => Ok(Self::Integer(i128::from(*value))),
+            Some(Value::Float(value)) if value.is_finite() => Ok(Self::Float(*value)),
+            _ => Err(invalid("Missing or invalid CWT timestamp")),
+        }
+    }
+
+    fn cmp_seconds(self, now: u64) -> Ordering {
+        let now = i128::from(now);
+        match self {
+            Self::Integer(value) => value.cmp(&now),
+            Self::Float(value) => (value as i128)
+                .cmp(&now)
+                .then_with(|| value.fract().partial_cmp(&0.0).unwrap_or(Ordering::Equal)),
+        }
     }
 }
 

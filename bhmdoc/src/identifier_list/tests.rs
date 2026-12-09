@@ -156,8 +156,11 @@ fn reference_fields(certificate: Option<&TestCertificate>) -> Value {
     Value::Map(fields)
 }
 
-fn reference() -> IdentifierListReference {
-    ciborium::from_reader(cbor(&reference_fields(None)).as_slice()).unwrap()
+fn verify_token(bytes: &[u8], trust_point: &X509) -> Result<IdentifierListStatus> {
+    let reference = ciborium::from_reader(cbor(&reference_fields(None)).as_slice()).unwrap();
+    let reference =
+        VerifiedIdentifierListReference::new(reference, Some(trust_point.clone()), "client")?;
+    ParsedIdentifierListToken::parse(bytes)?.verify_with_certificate(&reference, 150)
 }
 
 fn claims(uri: &str, exp: u64, identifiers: &[&[u8]]) -> Vec<(Value, Value)> {
@@ -270,7 +273,7 @@ fn accepts_all_draft_algorithm_and_curve_pairs() {
             Value::Tag(61, Box::new(tagged)),
         ] {
             assert_eq!(
-                token::verify(&cbor(&value), &reference(), &root.cert, 150, "client").unwrap(),
+                verify_token(&cbor(&value), &root.cert).unwrap(),
                 IdentifierListStatus::Revoked,
             );
         }
@@ -333,7 +336,7 @@ fn rejects_invalid_tokens() {
     ];
     for token in invalid_tokens {
         assert_eq!(
-            token::verify(&token_bytes(token), &reference(), &root.cert, 150, "client")
+            verify_token(&token_bytes(token), &root.cert)
                 .unwrap_err()
                 .error,
             MdocError::IdentifierList,
@@ -347,13 +350,13 @@ fn rejects_invalid_tokens() {
     ));
     let matching_audience = token_bytes(make(matching_audience));
     assert_eq!(
-        token::verify(&matching_audience, &reference(), &root.cert, 150, "client").unwrap(),
+        verify_token(&matching_audience, &root.cert).unwrap(),
         IdentifierListStatus::Revoked,
     );
 
     let mut trailing_bytes = token_bytes(make(valid_claims()));
     trailing_bytes.push(0);
-    assert!(token::verify(&trailing_bytes, &reference(), &root.cert, 150, "client").is_err());
+    assert!(verify_token(&trailing_bytes, &root.cert).is_err());
 }
 
 fn presentation(
@@ -471,6 +474,74 @@ fn verifier() -> Verifier {
         "response".to_owned(),
         "nonce".to_owned(),
     )
+}
+
+#[test]
+fn verifies_cached_token_for_each_authenticated_reference() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let root = TestCertificate::ec("root", true, None);
+    let issuer = TestCertificate::ec("issuer", true, Some(&root));
+    let other_issuer = TestCertificate::ec("other issuer", true, Some(&root));
+    let trust = X509Trust::new(vec![root.cert.clone()]);
+    let mut second_reference = reference_fields(None).into_map().unwrap();
+    second_reference[0].1 = Value::Bytes(vec![0x42]);
+    let presentations = [
+        presentation(&issuer, Some(reference_fields(None)), false, now),
+        presentation(&issuer, Some(Value::Map(second_reference)), false, now),
+        presentation(&other_issuer, Some(reference_fields(None)), false, now),
+    ];
+    let references = presentations.map(|response| {
+        verifier()
+            .verify_identifier_list_references(response, now, None, &trust, |_| {
+                Some(&Es256Verifier)
+            })
+            .unwrap()
+            .pop()
+            .unwrap()
+            .identifier_list
+            .unwrap()
+    });
+    let [revoked, active, unrelated] = &references;
+
+    let signer = TestCertificate::ec("list signer", false, Some(&issuer));
+    let mut claims = claims(URI, now + 60, &[ID]);
+    claims[1].1 = Value::Float(now as f64 + 0.5);
+    claims.push((5.into(), now.into()));
+    let bytes = token_bytes(signed_token(
+        &signer,
+        Algorithm::ES256,
+        signer.der(),
+        claims,
+        true,
+    ));
+    let client = Client::new(bytes.clone());
+    let fetched = tokio_test::block_on(revoked.fetch(&client)).unwrap();
+    assert_eq!(
+        fetched.verify_with_certificate(revoked, now).unwrap(),
+        IdentifierListStatus::Revoked
+    );
+    assert_eq!(
+        fetched.timing(),
+        IdentifierListTokenTiming {
+            iat: CwtNumericDate::Integer(now.into()),
+            nbf: Some(CwtNumericDate::Integer(now.into())),
+            exp: CwtNumericDate::Float(now as f64 + 0.5),
+            ttl: Some(10),
+        }
+    );
+
+    let cached = ParsedIdentifierListToken::parse(&bytes).unwrap();
+    assert_eq!(
+        cached.verify_with_certificate(active, now).unwrap(),
+        IdentifierListStatus::NotRevoked
+    );
+    assert!(cached.verify_with_certificate(unrelated, now).is_err());
+    assert!(cached.verify_with_certificate(active, now - 1).is_err());
+    assert!(cached.verify_with_certificate(active, now + 1).is_err());
+    assert_eq!(client.calls.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -665,9 +736,7 @@ fn rejects_signers_with_incompatible_certificate_key_usage() {
             true,
         ));
         assert_eq!(
-            token::verify(&bytes, &reference(), &root.cert, 150, "client")
-                .unwrap_err()
-                .error,
+            verify_token(&bytes, &root.cert).unwrap_err().error,
             MdocError::IdentifierList,
         );
     }
