@@ -23,6 +23,7 @@ use bh_jws_utils::{JwkPublic, SignatureVerifier, SigningAlgorithm};
 use bh_status_list::StatusClaim;
 use bherror::traits::{ErrorContext as _, ForeignError as _};
 use bhx5chain::X509Trust;
+use openssl::x509::X509;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,7 @@ use super::{
     request::NameSpaces,
 };
 use crate::{
+    identifier_list::IdentifierListReference,
     models::{
         data_retrieval::{
             common::{DataElementIdentifier, DataElementValue, DocType, NameSpace},
@@ -169,8 +171,9 @@ impl Document {
         jwk_public: Option<&JwkPublic>,
         trust: Option<&X509Trust>,
         get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
-    ) -> Result<()> {
-        self.issuer_signed
+    ) -> Result<Option<X509>> {
+        let issuer = self
+            .issuer_signed
             .verify_signature(trust, &get_signature_verifier)
             .ctx(|| "issuer signature")?;
 
@@ -186,7 +189,8 @@ impl Document {
                 get_signature_verifier,
                 &device_key,
             )
-            .ctx(|| "device signature")
+            .ctx(|| "device signature")?;
+        Ok(issuer)
     }
 
     /// Returns the document type of the credential.
@@ -201,6 +205,13 @@ impl Document {
     /// [1]: <https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-15.html>
     pub fn status(&self) -> Result<Option<StatusClaim>> {
         self.issuer_signed.status()
+    }
+
+    /// Gets the MSO's identifier-list reference, if present.
+    ///
+    /// See `IdentifierListInfo` in ISO/IEC DIS 18013-5:2026 §12.3.6.4.
+    pub fn identifier_list(&self) -> Result<Option<IdentifierListReference>> {
+        self.issuer_signed.identifier_list()
     }
 }
 
@@ -332,7 +343,7 @@ impl IssuerSigned {
         &self,
         trust: Option<&X509Trust>,
         get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
-    ) -> Result<()> {
+    ) -> Result<Option<X509>> {
         self.issuer_auth
             .verify_signature(trust, get_signature_verifier)
     }
@@ -364,6 +375,13 @@ impl IssuerSigned {
     /// [1]: <https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-15.html>
     pub fn status(&self) -> Result<Option<StatusClaim>> {
         self.issuer_auth.status()
+    }
+
+    /// Gets the MSO's identifier-list reference, if present.
+    ///
+    /// See `IdentifierListInfo` in ISO/IEC DIS 18013-5:2026 §12.3.6.4.
+    pub fn identifier_list(&self) -> Result<Option<IdentifierListReference>> {
+        self.issuer_auth.identifier_list()
     }
 }
 

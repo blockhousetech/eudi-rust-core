@@ -15,10 +15,11 @@ base64 = "0.21"
 bh-jws-utils = { path = "../bh-jws-utils", version = "0.6.2" }
 bh-status-list = { path = "../bh-status-list", version = "0.4" }
 bherror = { path = "../bherror", version = "0.1" }
-bhx5chain = { path = "../bhx5chain", version = "0.3" }
+bhx5chain = { path = "../bhx5chain", version = "0.3.4" }
 chrono = { version = "0.4", features = ["serde"] }
 ciborium = "0.2"
-coset = "0.3"
+coset = { version = "0.3", features = ["std"] }
+der = { version = "0.7", features = ["oid", "std"] }
 hex = "0.4"
 openssl = "0.10"
 rand = "0.8"
@@ -28,6 +29,7 @@ strum_macros = "0.27"
 
 [dev-dependencies]
 assert_matches = "1.5.0"
+tokio-test = "0.4"
 
 [[example]]
 name = "full_flow"
