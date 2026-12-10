@@ -41,7 +41,7 @@ use openssl::x509::X509;
 use super::response::{DigestID, IssuerNameSpaces, IssuerSignedItemBytes};
 use crate::{
     error::MdocError,
-    identifier_list::{deserialize_present, IdentifierListReference},
+    identifier_list::{optional_claim, IdentifierListReference},
     models::{
         data_retrieval::common::{DataElementIdentifier, DocType, NameSpace},
         Bytes, BytesCbor, DateTime,
@@ -419,17 +419,19 @@ pub struct MobileSecurityObject {
     status: Option<MsoStatus>,
 }
 
+/// The MSO's `Status` map from ISO/IEC DIS 18013-5:2026 §§12.3.4 and 12.3.6.2.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct MsoStatus {
-    #[serde(default, deserialize_with = "deserialize_present")]
+    #[serde(default, deserialize_with = "optional_claim")]
     #[serde(skip_serializing_if = "Option::is_none")]
     status_list: Option<StatusListReference>,
-    #[serde(default, deserialize_with = "deserialize_present")]
+    #[serde(default, deserialize_with = "optional_claim")]
     #[serde(skip_serializing_if = "Option::is_none")]
     // Validate this extension only when the caller uses the identifier-list mechanism.
     identifier_list: Option<ciborium::Value>,
 }
 
+/// The index and URI from the `StatusListInfo` referenced in ISO/IEC DIS 18013-5:2026 §12.3.6.5.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StatusListReference {
     idx: u64,

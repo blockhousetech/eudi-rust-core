@@ -352,6 +352,34 @@ fn rejects_invalid_tokens() {
         signed_token(&leaf, Algorithm::ES384, leaf.der(), valid_claims(), true),
     );
 
+    let with_critical_labels = |labels, protected| {
+        let mut token = make(valid_claims());
+        let header = if protected {
+            &mut token.protected.header
+        } else {
+            &mut token.unprotected
+        };
+        // Encode the raw crit parameter so an empty array stays on the wire.
+        header.rest.push((Label::Int(2), Value::Array(labels)));
+        token.signature = sign(ES256, &leaf.key, &token.tbs_data(&[]));
+        token
+    };
+    let critical_alg = with_critical_labels(vec![1.into()], true);
+    assert_eq!(
+        verify_token(&token_bytes(critical_alg), &root.cert).unwrap(),
+        IdentifierListStatus::Revoked,
+    );
+    reject("empty crit", with_critical_labels(vec![], true));
+    reject("critical typ", with_critical_labels(vec![16.into()], true));
+    reject(
+        "critical x5chain",
+        with_critical_labels(vec![33.into()], true),
+    );
+    reject(
+        "unprotected crit",
+        with_critical_labels(vec![1.into()], false),
+    );
+
     let matching_audience = with_claims(|claims| {
         claims.push((
             3.into(),

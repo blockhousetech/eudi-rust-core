@@ -21,6 +21,9 @@
 //! the signed list token, and the identifier lookup. Annex D.6 provides
 //! examples. [ISO catalogue]
 //!
+//! The ISO draft builds on the CWT format and validation rules of
+//! [Token Status List draft -12].
+//!
 //! Use [`Verifier::verify_identifier_list_references`][crate::Verifier::verify_identifier_list_references]
 //! to authenticate a presentation and obtain its list references. Fetch a token with
 //! [`VerifiedIdentifierListReference::fetch`] or parse one from your cache with
@@ -29,6 +32,7 @@
 //! performs the complete check in one call.
 //!
 //! [ISO catalogue]: https://www.iso.org/standard/91081.html
+//! [Token Status List draft -12]: https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-12.html
 
 mod client;
 mod token;
@@ -56,13 +60,15 @@ pub const IDENTIFIER_LIST_MEDIA_TYPE: &str = "application/identifierlist+cwt";
 pub struct IdentifierListReference {
     id: ByteString,
     uri: UriBuf,
-    #[serde(default, deserialize_with = "deserialize_present")]
+    #[serde(default, deserialize_with = "optional_claim")]
     #[serde(skip_serializing_if = "Option::is_none")]
     certificate: Option<ByteString>,
 }
 
 impl IdentifierListReference {
-    /// Returns the identifier used to look up this MSO in the list.
+    /// Returns the byte-string identifier used to look up this MSO in the list.
+    ///
+    /// ISO/IEC DIS 18013-5:2026 §12.3.6.4 requires a unique identifier per MSO.
     pub fn id(&self) -> &[u8] {
         &self.id.0
     }
@@ -180,10 +186,13 @@ impl From<ByteString> for Value {
     }
 }
 
-// An optional CDDL map entry can be absent, but its value must have the declared type.
-pub(crate) fn deserialize_present<'de, D, T>(
-    deserializer: D,
-) -> std::result::Result<Option<T>, D::Error>
+/// Deserializes a present map entry as `T` and wraps it in `Some`.
+///
+/// Pair this with `#[serde(default)]` so an omitted entry becomes `None`.
+/// This implements the CDDL `?` occurrence rule for a typed map entry. [RFC 8610 §3.2]
+///
+/// [RFC 8610 §3.2]: https://www.rfc-editor.org/rfc/rfc8610.html#section-3.2
+pub(crate) fn optional_claim<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
