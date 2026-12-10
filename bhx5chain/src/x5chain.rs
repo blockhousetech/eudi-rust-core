@@ -178,7 +178,10 @@ impl X5Chain {
 
     /// Validate against trusted roots and return the leaf certificate's immediate issuer.
     ///
-    /// A directly trusted self-signed leaf has no separate issuer and returns `None`.
+    /// The issuer is the certificate immediately after the leaf in the validated
+    /// path. A directly trusted self-signed leaf returns `None`. [RFC 5280 §6.1]
+    ///
+    /// [RFC 5280 §6.1]: https://www.rfc-editor.org/rfc/rfc5280.html#section-6.1
     pub fn verified_issuer(&self, trust: &X509Trust) -> Result<Option<X509>> {
         self.verify_path(trust.0.iter().cloned(), X509VerifyFlags::empty(), |ctx| {
             ctx.chain()
@@ -190,6 +193,10 @@ impl X5Chain {
     /// Validate a certificate chain up to the supplied trust point.
     ///
     /// The trust point may be an intermediate CA and must have been authorized by the caller.
+    /// OpenSSL's `X509_V_FLAG_PARTIAL_CHAIN` allows path validation to end at that CA.
+    /// [OpenSSL verification flags]
+    ///
+    /// [OpenSSL verification flags]: https://docs.openssl.org/3.0/man3/X509_VERIFY_PARAM_set_flags/
     pub fn verify_against_trust_point(&self, trust_point: &X509) -> Result<()> {
         self.verify_path(
             std::iter::once(trust_point.clone()),

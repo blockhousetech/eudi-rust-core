@@ -39,6 +39,8 @@ use openssl::{
 use super::{IdentifierListStatus, VerifiedIdentifierListReference, IDENTIFIER_LIST_MEDIA_TYPE};
 use crate::{MdocError, Result};
 
+// The protected COSE `typ` header identifies the type of the entire token.
+// RFC 9596 §§2 and 4. https://www.rfc-editor.org/rfc/rfc9596.html#section-2
 const CWT_TYPE: Label = Label::Int(16);
 const X5CHAIN: Label = Label::Int(HeaderParameter::X5Chain as i64);
 const ISSUER: Label = Label::Int(1);
@@ -69,7 +71,13 @@ pub struct ParsedIdentifierListToken {
 /// Timing claims from an identifier-list CWT.
 ///
 /// Timestamps are represented in whole seconds since the Unix epoch.
-/// ISO/IEC DIS 18013-5:2026 §12.3.6.3 requires `exp` and allows `ttl`.
+/// CWT defines `iat`, `nbf`, and `exp`. The Token Status List draft requires
+/// `iat` and defines the optional cache lifetime `ttl`. ISO/IEC DIS
+/// 18013-5:2026 §12.3.6.3 makes `exp` mandatory for MSO revocation lists.
+/// [CWT claims][cwt-claims] · [Token Status List draft §5.2][tsl-claims]
+///
+/// [cwt-claims]: https://www.rfc-editor.org/rfc/rfc8392.html#section-3.1
+/// [tsl-claims]: https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-12.html#section-5.2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdentifierListTokenTiming {
     /// The time the token was issued.
@@ -78,7 +86,7 @@ pub struct IdentifierListTokenTiming {
     pub nbf: Option<u64>,
     /// The time at which the token expires.
     pub exp: u64,
-    /// The maximum cache lifetime in seconds, if supplied.
+    /// The maximum time the token may be cached after fetching it, in seconds, if supplied.
     pub ttl: Option<u64>,
 }
 
@@ -88,10 +96,20 @@ impl ParsedIdentifierListToken {
     /// ISO/IEC DIS 18013-5:2026 §§12.3.6.3 and 12.3.6.4 define the envelope
     /// requirements and the list claim.
     ///
-    /// Like `bh-status-list`, this parser requires timestamps encoded as unsigned
-    /// CBOR integers in seconds since the Unix epoch.
+    /// The parser requires timestamps encoded as unsigned CBOR integers in
+    /// seconds since the Unix epoch, matching the policy in `bh-status-list`.
+    /// [Token Status List draft §5.2][tsl-claims] allows additional validation rules.
     ///
-    /// Accepts tag 18, a bare envelope, and tag 61 wrapping tag 18.
+    /// RFC 9052 defines tag 18 for `COSE_Sign1` and allows an untagged form
+    /// when the application already knows the message type. The ISO profile
+    /// supplies that context by requiring `COSE_Sign1`. The parser also accepts
+    /// the tag-18 form wrapped in the optional CWT tag 61.
+    /// [RFC 9052 §4.2][sign1] · [RFC 8392 §6][cwt-tag] · [RFC 8392 §7.2][cwt-validation]
+    ///
+    /// [sign1]: https://www.rfc-editor.org/rfc/rfc9052.html#section-4.2
+    /// [cwt-tag]: https://www.rfc-editor.org/rfc/rfc8392.html#section-6
+    /// [cwt-validation]: https://www.rfc-editor.org/rfc/rfc8392.html#section-7.2
+    /// [tsl-claims]: https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-12.html#section-5.2
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let (token, algorithm, chain) = parse_token(bytes)?;
         let payload = token
@@ -118,9 +136,18 @@ impl ParsedIdentifierListToken {
     ///
     /// ISO/IEC DIS 18013-5:2026 §12.3.6.2 defines the trust point for the protected
     /// certificate chain. Sections 12.3.6.3 and 12.3.6.4 define the signed token
-    /// and the revocation lookup. Verification checks the signature, exact URI,
-    /// any audience claim, and validity at the supplied Unix time in seconds.
+    /// and the revocation lookup. The certificate chain is encoded as `x5chain`.
+    /// [RFC 9360 §2][x5chain]
+    ///
+    /// Verification checks the signature, compares the CWT subject exactly
+    /// against the URI in the MSO, and checks any audience claim and the
+    /// validity period at the supplied Unix time in seconds.
     /// Use [`Self::timing`] to apply additional freshness and cache policies.
+    /// [RFC 8392 §3.1][cwt-claims] · [Token Status List draft §8.3][tsl-validation]
+    ///
+    /// [x5chain]: https://www.rfc-editor.org/rfc/rfc9360.html#section-2
+    /// [cwt-claims]: https://www.rfc-editor.org/rfc/rfc8392.html#section-3.1
+    /// [tsl-validation]: https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-12.html#section-8.3
     pub fn verify_with_certificate(
         &self,
         reference: &VerifiedIdentifierListReference,
@@ -176,35 +203,12 @@ fn parse_token(bytes: &[u8]) -> Result<(CoseSign1, Algorithm, Value)> {
         return Err(invalid("Invalid COSE_Sign1 envelope or missing payload"));
     };
 
+    // RFC 9052 §3 covers unique header labels across the header buckets.
+    // https://www.rfc-editor.org/rfc/rfc9052.html#section-3
     let mut headers = label_map(decode(&protected)?)?;
     let unprotected = label_map(unprotected)?;
-    let crit = Label::Int(HeaderParameter::Crit as i64);
-    if unprotected.contains_key(&crit) || unprotected.keys().any(|key| headers.contains_key(key)) {
-        return Err(invalid(
-            "Duplicate header labels or unprotected critical headers",
-        ));
-    }
-
-    let alg = Label::Int(HeaderParameter::Alg as i64);
-    if let Some(critical) = headers.remove(&crit) {
-        let critical = critical
-            .into_array()
-            .map_err(|_| invalid("Expected an array of critical labels"))?;
-        if critical.is_empty() {
-            return Err(invalid("Expected at least one critical label"));
-        }
-        let mut seen = Vec::new();
-        for entry in critical {
-            let label = Label::from_cbor_value(entry).foreign_err(|| MdocError::IdentifierList)?;
-            if [&alg, &CWT_TYPE, &X5CHAIN].contains(&&label)
-                && headers.contains_key(&label)
-                && !seen.contains(&label)
-            {
-                seen.push(label);
-            } else {
-                return Err(invalid("Unknown, absent or repeated critical header label"));
-            }
-        }
+    if unprotected.keys().any(|key| headers.contains_key(key)) {
+        return Err(invalid("Duplicate header labels across header buckets"));
     }
 
     let Some(Value::Text(media_type)) = headers.remove(&CWT_TYPE) else {
@@ -218,6 +222,19 @@ fn parse_token(bytes: &[u8]) -> Result<(CoseSign1, Algorithm, Value)> {
         .ok_or_else(|| invalid("Missing x5chain in the protected header"))?;
 
     let header = cose_header(headers)?;
+    let unprotected = cose_header(unprotected)?;
+    // RFC 9052 §3.1 requires critical labels to be protected and understood.
+    // Match bh-status-list by supporting only `alg` as a critical header.
+    // https://www.rfc-editor.org/rfc/rfc9052.html#section-3.1
+    if !unprotected.crit.is_empty()
+        || header
+            .crit
+            .iter()
+            .any(|label| *label != coset::RegisteredLabel::Assigned(HeaderParameter::Alg))
+    {
+        return Err(invalid("Unsupported COSE critical header"));
+    }
+
     let Some(coset::Algorithm::Assigned(
         algorithm @ (Algorithm::ES256 | Algorithm::ES384 | Algorithm::ES512 | Algorithm::EdDSA),
     )) = header.alg
@@ -229,10 +246,12 @@ fn parse_token(bytes: &[u8]) -> Result<(CoseSign1, Algorithm, Value)> {
 
     let token = CoseSign1 {
         protected: ProtectedHeader {
+            // Signature1 covers the received protected bytes. RFC 9052 §4.4.
+            // https://www.rfc-editor.org/rfc/rfc9052.html#section-4.4
             original_data: Some(protected),
             header,
         },
-        unprotected: cose_header(unprotected)?,
+        unprotected,
         payload: Some(payload),
         signature,
     };
@@ -265,6 +284,8 @@ pub(super) fn parse_certificate(bytes: &[u8]) -> Result<X509> {
 }
 
 fn parse_chain(value: &Value, trust_point: &X509) -> Result<bhx5chain::X5Chain> {
+    // x5chain carries one DER certificate or a leaf-first array. RFC 9360 §2.
+    // https://www.rfc-editor.org/rfc/rfc9360.html#section-2
     let certificates = match value {
         Value::Bytes(bytes) => vec![parse_certificate(bytes)?],
         Value::Array(values) if values.len() >= 2 => values
@@ -303,16 +324,20 @@ fn parse_chain(value: &Value, trust_point: &X509) -> Result<bhx5chain::X5Chain> 
 }
 
 fn check_signing_usage(certificate: &X509) -> Result<()> {
+    // Key Usage and Extended Key Usage are defined in RFC 5280 §§4.2.1.3 and 4.2.1.12.
+    // https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2.1.3
     const KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
     const EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
     const ANY_EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37.0");
+    // ISO/IEC DIS 18013-5:2026 §12.3.6.3 allows the OAuth status-signing EKU.
+    // IANA assigns id-kp-oauthStatusSigning value 45 under id-kp.
+    // https://www.iana.org/assignments/smi-numbers/smi-numbers.xhtml#smi-numbers-1.3.6.1.5.5.7.3
     const STATUS_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.45");
     const EXTENSIONS: Tag = Tag::ContextSpecific {
         constructed: true,
         number: TagNumber::N3,
     };
 
-    // Check the OAuth status-signing usage constraints on the validated leaf.
     let der = certificate
         .to_der()
         .foreign_err(|| MdocError::IdentifierList)?;
@@ -399,6 +424,8 @@ fn verify_signature(
         _ => return Err(invalid("Signature algorithm and EC curve do not match")),
     };
 
+    // COSE concatenates fixed-width ECDSA components. RFC 9053 §2.1.
+    // https://www.rfc-editor.org/rfc/rfc9053.html#section-2.1
     if signature.len() != 2 * width {
         return Err(invalid("Invalid COSE ECDSA signature length"));
     }
@@ -515,6 +542,8 @@ fn parse_identifiers(list: Value) -> Result<BTreeSet<Vec<u8>>> {
         key.into_text()
             .map_err(|_| invalid("Identifier-list field names must be text"))
     })?;
+    // ISO/IEC DIS 18013-5:2026 §12.3.6.4 uses the Token Status List aggregation URI.
+    // https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-12.html#section-9.2
     if let Some(aggregation_uri) = list.remove("aggregation_uri") {
         aggregation_uri
             .as_text()
@@ -574,6 +603,8 @@ fn unique_map<K: Ord>(
     let entries = value
         .into_map()
         .map_err(|_| invalid("Expected a CBOR map"))?;
+    // Reject duplicate keys before converting the CBOR map. RFC 8949 §5.6.
+    // https://www.rfc-editor.org/rfc/rfc8949.html#section-5.6
     let mut map = BTreeMap::new();
     for (key, value) in entries {
         if map.insert(parse_key(key)?, value).is_some() {
