@@ -39,7 +39,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{MdocError, Result};
 
 pub use client::IdentifierListClient;
-pub use token::{CwtNumericDate, IdentifierListTokenTiming, ParsedIdentifierListToken};
+pub use token::{IdentifierListTokenTiming, ParsedIdentifierListToken};
 
 /// HTTP media type and protected COSE type for identifier-list tokens.
 ///

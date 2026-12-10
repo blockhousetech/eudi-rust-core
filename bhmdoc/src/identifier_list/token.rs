@@ -13,10 +13,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use bh_status_list::UriBuf;
 use bherror::traits::{ForeignError as _, PropagateError as _};
@@ -71,30 +68,18 @@ pub struct ParsedIdentifierListToken {
 
 /// Timing claims from an identifier-list CWT.
 ///
+/// Timestamps are represented in whole seconds since the Unix epoch.
 /// ISO/IEC DIS 18013-5:2025 §12.3.6.3 requires `exp` and allows `ttl`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdentifierListTokenTiming {
     /// The time the token was issued.
-    pub iat: CwtNumericDate,
+    pub iat: u64,
     /// The earliest time the token may be accepted, if supplied.
-    pub nbf: Option<CwtNumericDate>,
+    pub nbf: Option<u64>,
     /// The time at which the token expires.
-    pub exp: CwtNumericDate,
+    pub exp: u64,
     /// The maximum cache lifetime in seconds, if supplied.
     pub ttl: Option<u64>,
-}
-
-/// A CWT timestamp in seconds since the Unix epoch.
-///
-/// The `NumericDate` encoding is defined in [RFC 8392 §2].
-///
-/// [RFC 8392 §2]: https://www.rfc-editor.org/rfc/rfc8392.html#section-2
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum CwtNumericDate {
-    /// A timestamp encoded as a CBOR integer.
-    Integer(i128),
-    /// A timestamp encoded as a finite CBOR floating-point value.
-    Float(f64),
 }
 
 impl ParsedIdentifierListToken {
@@ -102,6 +87,9 @@ impl ParsedIdentifierListToken {
     ///
     /// ISO/IEC DIS 18013-5:2025 §§12.3.6.3 and 12.3.6.4 define the envelope
     /// requirements and the list claim.
+    ///
+    /// Like `bh-status-list`, this parser requires timestamps encoded as unsigned
+    /// CBOR integers in seconds since the Unix epoch.
     ///
     /// Accepts tag 18, a bare envelope, and tag 61 wrapping tag 18.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -446,11 +434,11 @@ impl Claims {
             return Err(invalid("Invalid CWT token identifier"));
         }
         let timing = IdentifierListTokenTiming {
-            iat: CwtNumericDate::parse(claims.get(&ISSUED_AT))?,
-            exp: CwtNumericDate::parse(claims.get(&EXPIRATION))?,
+            iat: parse_timestamp(claims.get(&ISSUED_AT))?,
+            exp: parse_timestamp(claims.get(&EXPIRATION))?,
             nbf: claims
                 .get(&NOT_BEFORE)
-                .map(|value| CwtNumericDate::parse(Some(value)))
+                .map(|value| parse_timestamp(Some(value)))
                 .transpose()?,
             ttl: claims.get(&TTL).map(parse_ttl).transpose()?,
         };
@@ -481,14 +469,10 @@ impl Claims {
                 "CWT audience must include the verifier's client ID",
             ));
         }
-        if self.timing.exp.cmp_seconds(now) != Ordering::Greater {
+        if self.timing.exp <= now {
             return Err(invalid("Identifier list has expired"));
         }
-        if self
-            .timing
-            .nbf
-            .is_some_and(|nbf| nbf.cmp_seconds(now) == Ordering::Greater)
-        {
+        if self.timing.nbf.is_some_and(|nbf| nbf > now) {
             return Err(invalid("Identifier list is not yet valid"));
         }
         Ok(())
@@ -511,11 +495,19 @@ fn parse_audiences(value: &Value) -> Result<Vec<String>> {
 }
 
 fn parse_ttl(value: &Value) -> Result<u64> {
-    value
-        .as_integer()
-        .and_then(|n| u64::try_from(n).ok())
+    unsigned(value)
         .filter(|&ttl| ttl > 0)
         .ok_or_else(|| invalid("CWT ttl must be a positive unsigned integer"))
+}
+
+fn parse_timestamp(value: Option<&Value>) -> Result<u64> {
+    value
+        .and_then(unsigned)
+        .ok_or_else(|| invalid("CWT timestamp must be an unsigned integer"))
+}
+
+fn unsigned(value: &Value) -> Option<u64> {
+    u64::try_from(value.as_integer()?).ok()
 }
 
 fn parse_identifiers(list: Value) -> Result<BTreeSet<Vec<u8>>> {
@@ -559,26 +551,6 @@ fn parse_identifiers(list: Value) -> Result<BTreeSet<Vec<u8>>> {
 fn string_or_uri(value: &Value) -> Option<&str> {
     let value = value.as_text()?;
     (!value.contains(':') || value.parse::<UriBuf>().is_ok()).then_some(value)
-}
-
-impl CwtNumericDate {
-    fn parse(value: Option<&Value>) -> Result<Self> {
-        match value {
-            Some(Value::Integer(value)) => Ok(Self::Integer(i128::from(*value))),
-            Some(Value::Float(value)) if value.is_finite() => Ok(Self::Float(*value)),
-            _ => Err(invalid("Missing or invalid CWT timestamp")),
-        }
-    }
-
-    fn cmp_seconds(self, now: u64) -> Ordering {
-        let now = i128::from(now);
-        match self {
-            Self::Integer(value) => value.cmp(&now),
-            Self::Float(value) => (value as i128)
-                .cmp(&now)
-                .then_with(|| value.fract().partial_cmp(&0.0).unwrap_or(Ordering::Equal)),
-        }
-    }
 }
 
 fn decode(mut bytes: &[u8]) -> Result<Value> {

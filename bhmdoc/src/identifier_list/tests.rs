@@ -313,6 +313,14 @@ fn rejects_invalid_tokens() {
     reject_claims("missing iat", |claims| {
         claims.remove(2);
     });
+    reject_claims("fractional exp", |claims| claims[1].1 = Value::Float(200.5));
+    reject_claims("floating-point iat", |claims| {
+        claims[2].1 = Value::Float(140.0);
+    });
+    reject_claims("fractional nbf", |claims| {
+        claims.push((5.into(), Value::Float(149.5)));
+    });
+    reject_claims("negative iat", |claims| claims[2].1 = (-1).into());
     reject_claims("zero ttl", |claims| claims[3].1 = 0.into());
     reject_claims("status list claim", |claims| {
         claims.push((65533.into(), Value::Map(vec![])));
@@ -525,7 +533,7 @@ fn verifies_cached_token_for_each_authenticated_reference() {
 
     let signer = TestCertificate::ec("list signer", false, Some(&issuer));
     let mut claims = claims(now + 60, &[ID]);
-    claims[1].1 = Value::Float(now as f64 + 0.5);
+    claims[1].1 = (now + 1).into();
     claims.push((5.into(), now.into()));
     let client = Client::new(es256_token(&signer, signer.der(), claims));
     let fetched = tokio_test::block_on(revoked.fetch(&client)).unwrap();
@@ -536,9 +544,9 @@ fn verifies_cached_token_for_each_authenticated_reference() {
     assert_eq!(
         fetched.timing(),
         IdentifierListTokenTiming {
-            iat: CwtNumericDate::Integer(now.into()),
-            nbf: Some(CwtNumericDate::Integer(now.into())),
-            exp: CwtNumericDate::Float(now as f64 + 0.5),
+            iat: now,
+            nbf: Some(now),
+            exp: now + 1,
             ttl: Some(10),
         }
     );
