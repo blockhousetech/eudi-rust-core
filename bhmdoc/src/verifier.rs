@@ -122,6 +122,11 @@ impl Verifier {
     /// the `jwk_public` argument **MUST BE** the [`Verifier`]'s public JWK used
     /// to encrypt the response. Otherwise, it **MUST BE** [`None`].
     ///
+    /// Revocation checks are separate from this method. For identifier lists, use
+    /// [`Self::verify_with_identifier_lists`] to verify the presentation and check
+    /// revocation in one call, or use [`Self::verify_identifier_list_references`]
+    /// to obtain authenticated references for a separate list check.
+    ///
     /// # Error
     ///
     /// An error is returned if the provided [`DeviceResponse`] does not contain
@@ -199,8 +204,9 @@ impl Verifier {
 
     /// Verifies the presented mdocs and returns their authenticated identifier-list references.
     ///
-    /// Use [`VerifiedIdentifierListReference::fetch`] to retrieve a list, or verify a cached
-    /// token with [`ParsedIdentifierListToken::verify_with_certificate`].
+    /// To check revocation, fetch a token with [`VerifiedIdentifierListReference::fetch`]
+    /// or use a cached token. Then call [`ParsedIdentifierListToken::verify_with_certificate`]
+    /// with the authenticated reference.
     ///
     /// The arguments for presentation verification are the same as for [`Self::verify`].
     /// Issuer trust is required to establish the list signer's trust point under
