@@ -10,7 +10,7 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ### Added
 
-- Support for verifying ISO/IEC DIS 18013-5 identifier lists. Callers can
+- Support for verifying ISO/IEC DIS 18013-5:2026 identifier lists. Callers can
   fetch and verify a list in one call or verify a cached CWT against an
   authenticated mdoc reference.
 
