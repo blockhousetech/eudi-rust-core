@@ -298,6 +298,9 @@ fn rejects_invalid_tokens() {
     reject_claims("duplicate claim", |claims| {
         claims.push((4.into(), 300.into()))
     });
+    reject_claims("duplicate text claim", |claims| {
+        claims.extend([("example".into(), 1.into()), ("example".into(), 2.into())]);
+    });
     reject("duplicate ID", make(claims(200, &[ID, ID])));
     reject("expiration boundary", make(claims(150, &[ID])));
 
