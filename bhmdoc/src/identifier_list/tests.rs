@@ -49,6 +49,7 @@ use crate::{
         DeviceRequest, DeviceResponse, DocRequest,
     },
     utils::test::{device_signer, dummy_device_key, validity_info},
+    verifier::VerifiedIdentifierListClaims,
     Device, Issuer, Verifier,
 };
 
@@ -145,9 +146,9 @@ fn cbor<T: Serialize>(value: &T) -> Vec<u8> {
     bytes
 }
 
-fn reference_fields(certificate: Option<&TestCertificate>) -> Value {
+fn reference_fields(id: &[u8], certificate: Option<&TestCertificate>) -> Value {
     let mut fields = vec![
-        ("id".into(), Value::Bytes(ID.to_vec())),
+        ("id".into(), Value::Bytes(id.to_vec())),
         ("uri".into(), URI.into()),
     ];
     if let Some(certificate) = certificate {
@@ -157,19 +158,19 @@ fn reference_fields(certificate: Option<&TestCertificate>) -> Value {
 }
 
 fn verify_token(bytes: &[u8], trust_point: &X509) -> Result<IdentifierListStatus> {
-    let reference = ciborium::from_reader(cbor(&reference_fields(None)).as_slice()).unwrap();
+    let reference = reference_fields(ID, None).deserialized().unwrap();
     let reference =
         VerifiedIdentifierListReference::new(reference, Some(trust_point.clone()), "client")?;
     ParsedIdentifierListToken::parse(bytes)?.verify_with_certificate(&reference, 150)
 }
 
-fn claims(uri: &str, exp: u64, identifiers: &[&[u8]]) -> Vec<(Value, Value)> {
+fn claims(exp: u64, identifiers: &[&[u8]]) -> Vec<(Value, Value)> {
     let entries = identifiers
         .iter()
         .map(|id| (Value::Bytes(id.to_vec()), Value::Map(vec![])))
         .collect();
     vec![
-        (2.into(), uri.into()),
+        (2.into(), URI.into()),
         (4.into(), exp.into()),
         (6.into(), (exp - 60).into()),
         (65534.into(), 10.into()),
@@ -243,6 +244,10 @@ fn token_bytes(token: CoseSign1) -> Vec<u8> {
     cbor(&Value::Tag(18, Box::new(token.to_cbor_value().unwrap())))
 }
 
+fn es256_token(signer: &TestCertificate, chain: Value, claims: Vec<(Value, Value)>) -> Vec<u8> {
+    token_bytes(signed_token(signer, Algorithm::ES256, chain, claims, true))
+}
+
 #[test]
 fn accepts_all_draft_algorithm_and_curve_pairs() {
     let root = TestCertificate::ec("root", true, None);
@@ -265,13 +270,10 @@ fn accepts_all_draft_algorithm_and_curve_pairs() {
             key,
             Some("1.3.6.1.5.5.7.3.45"),
         );
-        let token = signed_token(&leaf, algorithm, leaf.der(), claims(URI, 200, &[ID]), true);
-        let tagged = Value::Tag(18, Box::new(token.clone().to_cbor_value().unwrap()));
-        for value in [
-            token.to_cbor_value().unwrap(),
-            tagged.clone(),
-            Value::Tag(61, Box::new(tagged)),
-        ] {
+        let token = signed_token(&leaf, algorithm, leaf.der(), claims(200, &[ID]), true);
+        let bare = token.to_cbor_value().unwrap();
+        let tagged = Value::Tag(18, Box::new(bare.clone()));
+        for value in [bare, tagged.clone(), Value::Tag(61, Box::new(tagged))] {
             assert_eq!(
                 verify_token(&cbor(&value), &root.cert).unwrap(),
                 IdentifierListStatus::Revoked,
@@ -286,71 +288,70 @@ fn rejects_invalid_tokens() {
     let root = TestCertificate::ec("root", true, None);
     let leaf = TestCertificate::ec("signer", false, Some(&root));
     let make = |claims| signed_token(&leaf, ES256, leaf.der(), claims, true);
-    let valid_claims = || claims(URI, 200, &[ID]);
-    let mut wrong_subject = valid_claims();
-    wrong_subject[0].1 = "https://EXAMPLE.com/identifierlists/1".into();
-    let mut wrong_audience = valid_claims();
-    wrong_audience.push((3.into(), Value::Array(vec!["other-client".into()])));
-    let mut missing_iat = valid_claims();
-    missing_iat.remove(2);
-    let mut bad_ttl = valid_claims();
-    bad_ttl[3].1 = 0.into();
-    let mut forbidden_status_list = valid_claims();
-    forbidden_status_list.push((65533.into(), Value::Map(vec![])));
-    let mut duplicate_id = valid_claims();
-    duplicate_id[4].1 = Value::Map(vec![(
-        "identifiers".into(),
-        Value::Map(vec![
-            (Value::Bytes(ID.to_vec()), Value::Map(vec![])),
-            (Value::Bytes(ID.to_vec()), Value::Map(vec![])),
-        ]),
-    )]);
-    let mut duplicate_claim = valid_claims();
-    duplicate_claim.push((4.into(), 300.into()));
-    let mut tampered = make(valid_claims());
-    tampered.payload = Some(cbor(&Value::Map(claims(URI, 200, &[]))));
-    let mut wrong_media_type = make(valid_claims());
-    wrong_media_type.protected.header.rest[0].1 = "application/statuslist+cwt".into();
-    let mut misplaced_type = make(valid_claims());
-    misplaced_type
-        .unprotected
-        .rest
-        .push(misplaced_type.protected.header.rest.remove(0));
-    let unprotected_chain = signed_token(&leaf, ES256, leaf.der(), valid_claims(), false);
-    let mismatched_algorithm =
-        signed_token(&leaf, Algorithm::ES384, leaf.der(), valid_claims(), true);
-    let invalid_tokens = [
-        make(wrong_subject),
-        make(wrong_audience),
-        make(missing_iat),
-        make(bad_ttl),
-        make(forbidden_status_list),
-        make(duplicate_id),
-        make(duplicate_claim),
-        make(claims(URI, 150, &[ID])),
-        tampered,
-        wrong_media_type,
-        misplaced_type,
-        unprotected_chain,
-        mismatched_algorithm,
-    ];
-    for token in invalid_tokens {
+    let valid_claims = || claims(200, &[ID]);
+    let with_claims = |edit: fn(&mut Vec<(Value, Value)>)| {
+        let mut claims = valid_claims();
+        edit(&mut claims);
+        make(claims)
+    };
+    let reject = |case, token| {
         assert_eq!(
             verify_token(&token_bytes(token), &root.cert)
                 .unwrap_err()
                 .error,
             MdocError::IdentifierList,
+            "{case}",
         );
-    }
+    };
+    let reject_claims = |case, edit| reject(case, with_claims(edit));
+    reject_claims("subject mismatch", |claims| {
+        claims[0].1 = "https://EXAMPLE.com/identifierlists/1".into();
+    });
+    reject_claims("audience mismatch", |claims| {
+        claims.push((3.into(), Value::Array(vec!["other-client".into()])));
+    });
+    reject_claims("missing iat", |claims| {
+        claims.remove(2);
+    });
+    reject_claims("zero ttl", |claims| claims[3].1 = 0.into());
+    reject_claims("status list claim", |claims| {
+        claims.push((65533.into(), Value::Map(vec![])));
+    });
+    reject_claims("duplicate claim", |claims| {
+        claims.push((4.into(), 300.into()))
+    });
+    reject("duplicate ID", make(claims(200, &[ID, ID])));
+    reject("expiration boundary", make(claims(150, &[ID])));
 
-    let mut matching_audience = valid_claims();
-    matching_audience.push((
-        3.into(),
-        Value::Array(vec!["other-client".into(), "client".into()]),
-    ));
-    let matching_audience = token_bytes(make(matching_audience));
+    let mut tampered = make(valid_claims());
+    tampered.payload = Some(cbor(&Value::Map(claims(200, &[]))));
+    reject("tampered payload", tampered);
+    let mut wrong_media_type = make(valid_claims());
+    wrong_media_type.protected.header.rest[0].1 = "application/statuslist+cwt".into();
+    reject("wrong media type", wrong_media_type);
+    let mut misplaced_type = make(valid_claims());
+    misplaced_type
+        .unprotected
+        .rest
+        .push(misplaced_type.protected.header.rest.remove(0));
+    reject("unprotected type", misplaced_type);
+    reject(
+        "unprotected chain",
+        signed_token(&leaf, ES256, leaf.der(), valid_claims(), false),
+    );
+    reject(
+        "algorithm and curve mismatch",
+        signed_token(&leaf, Algorithm::ES384, leaf.der(), valid_claims(), true),
+    );
+
+    let matching_audience = with_claims(|claims| {
+        claims.push((
+            3.into(),
+            Value::Array(vec!["other-client".into(), "client".into()]),
+        ));
+    });
     assert_eq!(
-        verify_token(&matching_audience, &root.cert).unwrap(),
+        verify_token(&token_bytes(matching_audience), &root.cert).unwrap(),
         IdentifierListStatus::Revoked,
     );
 
@@ -446,6 +447,7 @@ fn presentation(
     DeviceResponse::from_base64_cbor(&response.to_base64_cbor().unwrap()).unwrap()
 }
 
+#[derive(Default)]
 struct Client {
     bytes: Vec<u8>,
     calls: AtomicUsize,
@@ -455,8 +457,24 @@ impl Client {
     fn new(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
-            calls: AtomicUsize::new(0),
+            ..Self::default()
         }
+    }
+
+    fn verify(
+        &self,
+        response: DeviceResponse,
+        now: u64,
+        trust: &X509Trust,
+    ) -> Result<Vec<VerifiedIdentifierListClaims>> {
+        tokio_test::block_on(verifier().verify_with_identifier_lists(
+            response,
+            now,
+            None,
+            trust,
+            |_| Some(&Es256Verifier),
+            self,
+        ))
     }
 }
 
@@ -476,48 +494,40 @@ fn verifier() -> Verifier {
     )
 }
 
-#[test]
-fn verifies_cached_token_for_each_authenticated_reference() {
-    let now = SystemTime::now()
+fn now() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_secs();
+        .as_secs()
+}
+
+#[test]
+fn verifies_cached_token_for_each_authenticated_reference() {
+    let now = now();
     let root = TestCertificate::ec("root", true, None);
     let issuer = TestCertificate::ec("issuer", true, Some(&root));
     let other_issuer = TestCertificate::ec("other issuer", true, Some(&root));
     let trust = X509Trust::new(vec![root.cert.clone()]);
-    let mut second_reference = reference_fields(None).into_map().unwrap();
-    second_reference[0].1 = Value::Bytes(vec![0x42]);
-    let presentations = [
-        presentation(&issuer, Some(reference_fields(None)), false, now),
-        presentation(&issuer, Some(Value::Map(second_reference)), false, now),
-        presentation(&other_issuer, Some(reference_fields(None)), false, now),
-    ];
-    let references = presentations.map(|response| {
-        verifier()
-            .verify_identifier_list_references(response, now, None, &trust, |_| {
-                Some(&Es256Verifier)
-            })
-            .unwrap()
-            .pop()
-            .unwrap()
-            .identifier_list
-            .unwrap()
-    });
+    let references =
+        [(&issuer, ID), (&issuer, &[0x42]), (&other_issuer, ID)].map(|(issuer, id)| {
+            let response = presentation(issuer, Some(reference_fields(id, None)), false, now);
+            verifier()
+                .verify_identifier_list_references(response, now, None, &trust, |_| {
+                    Some(&Es256Verifier)
+                })
+                .unwrap()
+                .pop()
+                .unwrap()
+                .identifier_list
+                .unwrap()
+        });
     let [revoked, active, unrelated] = &references;
 
     let signer = TestCertificate::ec("list signer", false, Some(&issuer));
-    let mut claims = claims(URI, now + 60, &[ID]);
+    let mut claims = claims(now + 60, &[ID]);
     claims[1].1 = Value::Float(now as f64 + 0.5);
     claims.push((5.into(), now.into()));
-    let bytes = token_bytes(signed_token(
-        &signer,
-        Algorithm::ES256,
-        signer.der(),
-        claims,
-        true,
-    ));
-    let client = Client::new(bytes.clone());
+    let client = Client::new(es256_token(&signer, signer.der(), claims));
     let fetched = tokio_test::block_on(revoked.fetch(&client)).unwrap();
     assert_eq!(
         fetched.verify_with_certificate(revoked, now).unwrap(),
@@ -533,7 +543,7 @@ fn verifies_cached_token_for_each_authenticated_reference() {
         }
     );
 
-    let cached = ParsedIdentifierListToken::parse(&bytes).unwrap();
+    let cached = ParsedIdentifierListToken::parse(&client.bytes).unwrap();
     assert_eq!(
         cached.verify_with_certificate(active, now).unwrap(),
         IdentifierListStatus::NotRevoked
@@ -546,136 +556,84 @@ fn verifies_cached_token_for_each_authenticated_reference() {
 
 #[test]
 fn verifies_presentations_using_both_trust_paths() {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = now();
     let root = TestCertificate::ec("document root", true, None);
     let intermediate = TestCertificate::ec("document intermediate", true, Some(&root));
     let unrelated = TestCertificate::ec("unrelated trusted CA", true, None);
     let trust = X509Trust::new(vec![root.cert.clone(), unrelated.cert.clone()]);
 
-    let run = |response, client: &Client| {
-        tokio_test::block_on(verifier().verify_with_identifier_lists(
-            response,
-            now,
-            None,
-            &trust,
-            |_| Some(&Es256Verifier),
-            client,
-        ))
-    };
-
-    let response = presentation(&intermediate, Some(reference_fields(None)), true, now);
+    let response = presentation(&intermediate, Some(reference_fields(ID, None)), true, now);
     let leaf = TestCertificate::ec("list signer", false, Some(&intermediate));
-    let bytes = token_bytes(signed_token(
-        &leaf,
-        Algorithm::ES256,
-        leaf.der(),
-        claims(URI, now + 60, &[ID]),
-        true,
-    ));
-    let client = Client::new(bytes);
-    let result = run(response.clone(), &client).unwrap();
+    let default_list = Client::new(es256_token(&leaf, leaf.der(), claims(now + 60, &[ID])));
+    let result = default_list.verify(response.clone(), now, &trust).unwrap();
     assert_eq!(
         result[0].identifier_list_status,
         IdentifierListStatus::Revoked
     );
     assert_eq!(result[0].claims.status.as_ref().unwrap().idx(), 11);
     assert_eq!(result[0].identifier_list.as_ref().unwrap().id(), ID);
-    assert_eq!(client.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(default_list.calls.load(Ordering::Relaxed), 1);
+
+    for ca in [&unrelated, &root] {
+        let leaf = TestCertificate::ec("unauthorized list signer", false, Some(ca));
+        let list = Client::new(es256_token(&leaf, leaf.der(), claims(now + 60, &[])));
+        assert_eq!(
+            list.verify(response.clone(), now, &trust)
+                .unwrap_err()
+                .error,
+            MdocError::IdentifierList,
+            "unauthorized CA: {:?}",
+            ca.cert.subject_name(),
+        );
+    }
 
     let delegated = TestCertificate::ec("explicit trust point", true, Some(&unrelated));
     let list_ca = TestCertificate::ec("list intermediate", true, Some(&delegated));
     let leaf = TestCertificate::ec("delegated list signer", false, Some(&list_ca));
     let chain = Value::Array(vec![leaf.der(), list_ca.der()]);
-    let bytes = token_bytes(signed_token(
+    let delegated_list = Client::new(es256_token(
         &leaf,
-        Algorithm::ES256,
         chain,
-        claims(URI, now + 60, &[&[0, 0xff, 0x81]]),
-        true,
+        claims(now + 60, &[&[0, 0xff, 0x81]]),
     ));
-    let client = Client::new(bytes);
     let explicit = presentation(
         &intermediate,
-        Some(reference_fields(Some(&delegated))),
+        Some(reference_fields(ID, Some(&delegated))),
         false,
         now,
     );
-    let result = run(explicit.clone(), &client).unwrap();
+    let result = delegated_list
+        .verify(explicit.clone(), now, &trust)
+        .unwrap();
     assert_eq!(
         result[0].identifier_list_status,
         IdentifierListStatus::NotRevoked
     );
     assert!(result[0].claims.status.is_none());
 
-    let unrelated_leaf = TestCertificate::ec("unauthorized signer", false, Some(&unrelated));
-    let bytes = token_bytes(signed_token(
-        &unrelated_leaf,
-        Algorithm::ES256,
-        unrelated_leaf.der(),
-        claims(URI, now + 60, &[]),
-        true,
-    ));
-    let client = Client::new(bytes);
     assert_eq!(
-        run(response.clone(), &client).unwrap_err().error,
-        MdocError::IdentifierList
-    );
-
-    let root_leaf = TestCertificate::ec("root's list signer", false, Some(&root));
-    let bytes = token_bytes(signed_token(
-        &root_leaf,
-        Algorithm::ES256,
-        root_leaf.der(),
-        claims(URI, now + 60, &[]),
-        true,
-    ));
-    let client = Client::new(bytes);
-    assert_eq!(
-        run(response, &client).unwrap_err().error,
-        MdocError::IdentifierList
-    );
-
-    let fallback_leaf = TestCertificate::ec("fallback signer", false, Some(&intermediate));
-    let bytes = token_bytes(signed_token(
-        &fallback_leaf,
-        Algorithm::ES256,
-        fallback_leaf.der(),
-        claims(URI, now + 60, &[]),
-        true,
-    ));
-    let client = Client::new(bytes);
-    assert_eq!(
-        run(explicit, &client).unwrap_err().error,
+        default_list
+            .verify(explicit, now, &trust)
+            .unwrap_err()
+            .error,
         MdocError::IdentifierList
     );
 }
 
 #[test]
 fn verifies_mdoc_before_any_fetch() {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = now();
     let root = TestCertificate::ec("root", true, None);
     let intermediate = TestCertificate::ec("document intermediate", true, Some(&root));
-    let response = presentation(&intermediate, Some(reference_fields(None)), false, now);
-    let client = Client::new(vec![]);
+    let response = presentation(&intermediate, Some(reference_fields(ID, None)), false, now);
+    let client = Client::default();
     let untrusted = X509Trust::new(vec![]);
-    let verify = |response, trust| {
-        tokio_test::block_on(verifier().verify_with_identifier_lists(
-            response,
-            now,
-            None,
-            trust,
-            |_| Some(&Es256Verifier),
-            &client,
-        ))
-    };
+    let trusted = X509Trust::new(vec![root.cert.clone()]);
     assert_eq!(
-        verify(response.clone(), &untrusted).unwrap_err().error,
+        client
+            .verify(response.clone(), now, &untrusted)
+            .unwrap_err()
+            .error,
         MdocError::X5Chain
     );
 
@@ -683,9 +641,9 @@ fn verifies_mdoc_before_any_fetch() {
     let mut bad_document = documents[0].clone();
     bad_document.issuer_signed.issuer_auth.0.signature[0] ^= 1;
     documents.push(bad_document);
-    let trusted = X509Trust::new(vec![root.cert.clone()]);
     assert_eq!(
-        verify(DeviceResponse::new(documents), &trusted)
+        client
+            .verify(DeviceResponse::new(documents), now, &trusted)
             .unwrap_err()
             .error,
         MdocError::InvalidSignature
@@ -696,7 +654,10 @@ fn verifies_mdoc_before_any_fetch() {
     ]);
     let response = presentation(&intermediate, Some(malformed), true, now);
     assert_eq!(
-        verify(response.clone(), &trusted).unwrap_err().error,
+        client
+            .verify(response.clone(), now, &trusted)
+            .unwrap_err()
+            .error,
         MdocError::IdentifierList
     );
     let claims = verifier()
@@ -707,7 +668,7 @@ fn verifies_mdoc_before_any_fetch() {
     assert_eq!(claims[0].status.as_ref().unwrap().idx(), 11);
 
     let response = presentation(&intermediate, None, false, now);
-    let result = verify(response, &trusted).unwrap();
+    let result = client.verify(response, now, &trusted).unwrap();
     assert_eq!(
         result[0].identifier_list_status,
         IdentifierListStatus::NoIdentifierList
@@ -728,13 +689,7 @@ fn rejects_signers_with_incompatible_certificate_key_usage() {
         Some("1.3.6.1.5.5.7.3.1"),
     );
     for leaf in [only_ca, only_tls] {
-        let bytes = token_bytes(signed_token(
-            &leaf,
-            Algorithm::ES256,
-            leaf.der(),
-            claims(URI, 200, &[ID]),
-            true,
-        ));
+        let bytes = es256_token(&leaf, leaf.der(), claims(200, &[ID]));
         assert_eq!(
             verify_token(&bytes, &root.cert).unwrap_err().error,
             MdocError::IdentifierList,
