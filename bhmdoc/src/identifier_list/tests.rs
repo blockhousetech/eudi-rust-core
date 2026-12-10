@@ -31,7 +31,7 @@ use openssl::{
     hash::MessageDigest,
     nid::Nid,
     pkey::{PKey, Private},
-    sign::Signer,
+    sha::sha256,
     x509::{
         extension::{
             AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage,
@@ -189,13 +189,12 @@ fn claims(exp: u64, identifiers: &[&[u8]]) -> Vec<(Value, Value)> {
 
 fn signed_token(
     signer: &TestCertificate,
-    algorithm: Algorithm,
     chain: Value,
     claims: Vec<(Value, Value)>,
     protect_chain: bool,
 ) -> CoseSign1 {
     let mut protected = Header {
-        alg: Some(coset::Algorithm::Assigned(algorithm)),
+        alg: Some(coset::Algorithm::Assigned(Algorithm::ES256)),
         rest: vec![(Label::Int(16), IDENTIFIER_LIST_MEDIA_TYPE.into())],
         ..Header::default()
     };
@@ -210,29 +209,14 @@ fn signed_token(
         .protected(protected)
         .unprotected(unprotected)
         .payload(cbor(&Value::Map(claims)))
-        .create_signature(&[], |data| sign(algorithm, &signer.key, data))
+        .create_signature(&[], |data| sign_es256(&signer.key, data))
         .build()
 }
 
-fn sign(algorithm: Algorithm, key: &PKey<Private>, data: &[u8]) -> Vec<u8> {
-    let digest = match algorithm {
-        Algorithm::ES256 => MessageDigest::sha256(),
-        Algorithm::ES384 => MessageDigest::sha384(),
-        Algorithm::ES512 => MessageDigest::sha512(),
-        Algorithm::EdDSA => {
-            return Signer::new_without_digest(key)
-                .unwrap()
-                .sign_oneshot_to_vec(data)
-                .unwrap();
-        }
-        _ => unreachable!("unsupported algorithm in fixture"),
-    };
-    let der = Signer::new(digest, key)
-        .unwrap()
-        .sign_oneshot_to_vec(data)
-        .unwrap();
-    let signature = EcdsaSig::from_der(&der).unwrap();
-    let width = key.ec_key().unwrap().group().degree().div_ceil(8) as i32;
+fn sign_es256(key: &PKey<Private>, data: &[u8]) -> Vec<u8> {
+    let key = key.ec_key().unwrap();
+    let signature = EcdsaSig::sign(&sha256(data), &key).unwrap();
+    let width = key.group().degree().div_ceil(u8::BITS) as i32;
     [
         signature.r().to_vec_padded(width).unwrap(),
         signature.s().to_vec_padded(width).unwrap(),
@@ -245,49 +229,35 @@ fn token_bytes(token: CoseSign1) -> Vec<u8> {
 }
 
 fn es256_token(signer: &TestCertificate, chain: Value, claims: Vec<(Value, Value)>) -> Vec<u8> {
-    token_bytes(signed_token(signer, Algorithm::ES256, chain, claims, true))
+    token_bytes(signed_token(signer, chain, claims, true))
 }
 
 #[test]
-fn accepts_all_draft_algorithm_and_curve_pairs() {
+fn accepts_es256_cwt_envelopes() {
     let root = TestCertificate::ec("root", true, None);
-    let algorithms = [
-        (Algorithm::ES256, ec_key(Nid::X9_62_PRIME256V1)),
-        (Algorithm::ES256, ec_key(Nid::BRAINPOOL_P256R1)),
-        (Algorithm::ES384, ec_key(Nid::SECP384R1)),
-        (Algorithm::ES384, ec_key(Nid::BRAINPOOL_P320R1)),
-        (Algorithm::ES384, ec_key(Nid::BRAINPOOL_P384R1)),
-        (Algorithm::ES512, ec_key(Nid::SECP521R1)),
-        (Algorithm::ES512, ec_key(Nid::BRAINPOOL_P512R1)),
-        (Algorithm::EdDSA, PKey::generate_ed25519().unwrap()),
-        (Algorithm::EdDSA, PKey::generate_ed448().unwrap()),
-    ];
-    for (algorithm, key) in algorithms {
-        let leaf = TestCertificate::new(
-            "signer",
-            false,
-            Some(&root),
-            key,
-            Some("1.3.6.1.5.5.7.3.45"),
+    let leaf = TestCertificate::new(
+        "signer",
+        false,
+        Some(&root),
+        ec_key(Nid::X9_62_PRIME256V1),
+        Some("1.3.6.1.5.5.7.3.45"),
+    );
+    let token = signed_token(&leaf, leaf.der(), claims(200, &[ID]), true);
+    let bare = token.to_cbor_value().unwrap();
+    let tagged = Value::Tag(18, Box::new(bare.clone()));
+    for value in [bare, tagged.clone(), Value::Tag(61, Box::new(tagged))] {
+        assert_eq!(
+            verify_token(&cbor(&value), &root.cert).unwrap(),
+            IdentifierListStatus::Revoked,
         );
-        let token = signed_token(&leaf, algorithm, leaf.der(), claims(200, &[ID]), true);
-        let bare = token.to_cbor_value().unwrap();
-        let tagged = Value::Tag(18, Box::new(bare.clone()));
-        for value in [bare, tagged.clone(), Value::Tag(61, Box::new(tagged))] {
-            assert_eq!(
-                verify_token(&cbor(&value), &root.cert).unwrap(),
-                IdentifierListStatus::Revoked,
-            );
-        }
     }
 }
 
 #[test]
 fn rejects_invalid_tokens() {
-    use Algorithm::ES256;
     let root = TestCertificate::ec("root", true, None);
     let leaf = TestCertificate::ec("signer", false, Some(&root));
-    let make = |claims| signed_token(&leaf, ES256, leaf.der(), claims, true);
+    let make = |claims| signed_token(&leaf, leaf.der(), claims, true);
     let valid_claims = || claims(200, &[ID]);
     let with_claims = |edit: fn(&mut Vec<(Value, Value)>)| {
         let mut claims = valid_claims();
@@ -345,11 +315,22 @@ fn rejects_invalid_tokens() {
     reject("unprotected type", misplaced_type);
     reject(
         "unprotected chain",
-        signed_token(&leaf, ES256, leaf.der(), valid_claims(), false),
+        signed_token(&leaf, leaf.der(), valid_claims(), false),
+    );
+    let mut es384 = make(valid_claims());
+    es384.protected.header.alg = Some(coset::Algorithm::Assigned(Algorithm::ES384));
+    assert!(ParsedIdentifierListToken::parse(&token_bytes(es384)).is_err());
+
+    let brainpool = TestCertificate::new(
+        "Brainpool signer",
+        false,
+        Some(&root),
+        ec_key(Nid::BRAINPOOL_P256R1),
+        None,
     );
     reject(
-        "algorithm and curve mismatch",
-        signed_token(&leaf, Algorithm::ES384, leaf.der(), valid_claims(), true),
+        "ES256 with a curve outside the supported profile",
+        signed_token(&brainpool, brainpool.der(), valid_claims(), true),
     );
 
     let with_critical_labels = |labels, protected| {
@@ -361,7 +342,7 @@ fn rejects_invalid_tokens() {
         };
         // Encode the raw crit parameter so an empty array stays on the wire.
         header.rest.push((Label::Int(2), Value::Array(labels)));
-        token.signature = sign(ES256, &leaf.key, &token.tbs_data(&[]));
+        token.signature = sign_es256(&leaf.key, &token.tbs_data(&[]));
         token
     };
     let critical_alg = with_critical_labels(vec![1.into()], true);

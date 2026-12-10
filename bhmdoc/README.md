@@ -40,8 +40,8 @@ for each reference before using its status or timing claims. Use `iat` for
 freshness checks and `exp`, `ttl`, and the fetch time to schedule cache
 refreshes. [Token Status List draft, §8.3][5]
 
-The parser requires timestamp claims encoded as unsigned CBOR integers in
-seconds since the Unix epoch.
+Identifier-list verification supports ES256 with P-256. Timestamp claims
+must be encoded as unsigned CBOR integers in seconds since the Unix epoch.
 
 ## Changelog
 
