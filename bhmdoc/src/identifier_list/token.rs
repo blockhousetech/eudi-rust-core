@@ -15,30 +15,28 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bh_jws_utils::{openssl_ec_pub_key_to_jwk, Es256Verifier, SignatureVerifier as _};
 use bh_status_list::UriBuf;
-use bherror::traits::{ForeignError as _, PropagateError as _};
+use bherror::traits::{ForeignBoxed as _, ForeignError as _, PropagateError as _};
 use ciborium::Value;
 use coset::{
     iana::{Algorithm, HeaderParameter},
-    AsCborValue as _, CoseSign1, Header, Label, ProtectedHeader,
+    AsCborValue as _, CoseSign1, Header, Label, ProtectedHeader, TaggedCborSerializable as _,
 };
 use der::{
     asn1::{AnyRef, BitStringRef, ObjectIdentifier, OctetStringRef},
     Decode as _, Reader as _, Tag, TagNumber, Tagged as _,
 };
 use openssl::{
-    bn::BigNum,
-    ecdsa::EcdsaSig,
-    hash::MessageDigest,
     nid::Nid,
-    pkey::{Id, PKeyRef, Public},
-    sign::Verifier,
     x509::{X509VerifyResult, X509},
 };
 
 use super::{IdentifierListStatus, VerifiedIdentifierListReference, IDENTIFIER_LIST_MEDIA_TYPE};
 use crate::{MdocError, Result};
 
+// RFC 8392 §6 assigns the outer CWT tag.
+const CWT_TAG: u64 = 61;
 // The protected COSE `typ` header identifies the type of the entire token.
 // RFC 9596 §§2 and 4. https://www.rfc-editor.org/rfc/rfc9596.html#section-2
 const CWT_TYPE: Label = Label::Int(16);
@@ -63,7 +61,6 @@ const TTL: Label = Label::Int(65534);
 /// Verify it against an authenticated mdoc reference before relying on its contents.
 pub struct ParsedIdentifierListToken {
     token: CoseSign1,
-    algorithm: Algorithm,
     chain: Value,
     claims: Claims,
 }
@@ -94,7 +91,8 @@ impl ParsedIdentifierListToken {
     /// Parses the header and claims of a binary `COSE_Sign1` identifier-list token.
     ///
     /// ISO/IEC DIS 18013-5:2026 §§12.3.6.3 and 12.3.6.4 define the envelope
-    /// requirements and the list claim.
+    /// requirements and the list claim. This verifier supports ES256 with P-256,
+    /// as used by the OpenID4VP HAIP identifier-list conformance test.
     ///
     /// The parser requires timestamps encoded as unsigned CBOR integers in
     /// seconds since the Unix epoch, matching the policy in `bh-status-list`.
@@ -111,7 +109,7 @@ impl ParsedIdentifierListToken {
     /// [cwt-validation]: https://www.rfc-editor.org/rfc/rfc8392.html#section-7.2
     /// [tsl-claims]: https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-12.html#section-5.2
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let (token, algorithm, chain) = parse_token(bytes)?;
+        let (token, chain) = parse_token(bytes)?;
         let payload = token
             .payload
             .as_deref()
@@ -119,7 +117,6 @@ impl ParsedIdentifierListToken {
         let claims = Claims::parse(payload)?;
         Ok(Self {
             token,
-            algorithm,
             chain,
             claims,
         })
@@ -158,8 +155,20 @@ impl ParsedIdentifierListToken {
         let key = chain
             .leaf_certificate_key()
             .with_err(|| MdocError::IdentifierList)?;
+        let ec_key = key.ec_key().foreign_err(|| MdocError::IdentifierList)?;
+        if ec_key.group().curve_name() != Some(Nid::X9_62_PRIME256V1) {
+            return Err(invalid("Identifier list signer must use P-256"));
+        }
+        let jwk =
+            openssl_ec_pub_key_to_jwk(&ec_key, None).with_err(|| MdocError::IdentifierList)?;
+
+        // COSE ES256 uses the same fixed-width R and S encoding as JWS. RFC 9053 §2.1.
+        // https://www.rfc-editor.org/rfc/rfc9053.html#section-2.1
         self.token.verify_signature(&[], |signature, data| {
-            if verify_signature(self.algorithm, &key, signature, data)? {
+            if Es256Verifier
+                .verify(data, signature, &jwk)
+                .foreign_boxed_err(|| MdocError::IdentifierList)?
+            {
                 Ok(())
             } else {
                 Err(invalid("Invalid COSE signature"))
@@ -183,13 +192,13 @@ struct Claims {
     identifiers: BTreeSet<Vec<u8>>,
 }
 
-fn parse_token(bytes: &[u8]) -> Result<(CoseSign1, Algorithm, Value)> {
+fn parse_token(bytes: &[u8]) -> Result<(CoseSign1, Value)> {
     let value = match decode(bytes)? {
-        Value::Tag(61, cwt) => match *cwt {
-            Value::Tag(18, sign1) => *sign1,
+        Value::Tag(CWT_TAG, cwt) => match *cwt {
+            Value::Tag(CoseSign1::TAG, sign1) => *sign1,
             _ => return Err(invalid("A tagged CWT must wrap a tagged COSE_Sign1")),
         },
-        Value::Tag(18, sign1) => *sign1,
+        Value::Tag(CoseSign1::TAG, sign1) => *sign1,
         value => value,
     };
     let envelope: [Value; 4] = value
@@ -235,14 +244,9 @@ fn parse_token(bytes: &[u8]) -> Result<(CoseSign1, Algorithm, Value)> {
         return Err(invalid("Unsupported COSE critical header"));
     }
 
-    let Some(coset::Algorithm::Assigned(
-        algorithm @ (Algorithm::ES256 | Algorithm::ES384 | Algorithm::ES512 | Algorithm::EdDSA),
-    )) = header.alg
-    else {
-        return Err(invalid(
-            "Missing or unsupported protected signature algorithm",
-        ));
-    };
+    if header.alg != Some(coset::Algorithm::Assigned(Algorithm::ES256)) {
+        return Err(invalid("Expected ES256 in the protected header"));
+    }
 
     let token = CoseSign1 {
         protected: ProtectedHeader {
@@ -255,7 +259,7 @@ fn parse_token(bytes: &[u8]) -> Result<(CoseSign1, Algorithm, Value)> {
         payload: Some(payload),
         signature,
     };
-    Ok((token, algorithm, chain))
+    Ok((token, chain))
 }
 
 fn cose_header(headers: BTreeMap<Label, Value>) -> Result<Header> {
@@ -392,52 +396,6 @@ fn check_signing_usage(certificate: &X509) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn verify_signature(
-    algorithm: Algorithm,
-    key: &PKeyRef<Public>,
-    signature: &[u8],
-    data: &[u8],
-) -> Result<bool> {
-    // ISO/IEC DIS 18013-5:2026 §12.3.6.3 specifies the permitted algorithm and curve pairs.
-    if algorithm == Algorithm::EdDSA {
-        if !matches!(key.id(), Id::ED25519 | Id::ED448) {
-            return Err(invalid("Unsupported curve for EdDSA"));
-        }
-        return Verifier::new_without_digest(key)
-            .and_then(|mut verifier| verifier.verify_oneshot(signature, data))
-            .foreign_err(|| MdocError::IdentifierList);
-    }
-
-    let ec_key = key.ec_key().foreign_err(|| MdocError::IdentifierList)?;
-    let (digest, width) = match (algorithm, ec_key.group().curve_name()) {
-        (Algorithm::ES256, Some(Nid::X9_62_PRIME256V1 | Nid::BRAINPOOL_P256R1)) => {
-            (MessageDigest::sha256(), 32)
-        }
-        (Algorithm::ES384, Some(Nid::BRAINPOOL_P320R1)) => (MessageDigest::sha384(), 40),
-        (Algorithm::ES384, Some(Nid::SECP384R1 | Nid::BRAINPOOL_P384R1)) => {
-            (MessageDigest::sha384(), 48)
-        }
-        (Algorithm::ES512, Some(Nid::BRAINPOOL_P512R1)) => (MessageDigest::sha512(), 64),
-        (Algorithm::ES512, Some(Nid::SECP521R1)) => (MessageDigest::sha512(), 66),
-        _ => return Err(invalid("Signature algorithm and EC curve do not match")),
-    };
-
-    // COSE concatenates fixed-width ECDSA components. RFC 9053 §2.1.
-    // https://www.rfc-editor.org/rfc/rfc9053.html#section-2.1
-    if signature.len() != 2 * width {
-        return Err(invalid("Invalid COSE ECDSA signature length"));
-    }
-    let (r, s) = signature.split_at(width);
-    let r = BigNum::from_slice(r).foreign_err(|| MdocError::IdentifierList)?;
-    let s = BigNum::from_slice(s).foreign_err(|| MdocError::IdentifierList)?;
-    let der = EcdsaSig::from_private_components(r, s)
-        .and_then(|signature| signature.to_der())
-        .foreign_err(|| MdocError::IdentifierList)?;
-    Verifier::new(digest, key)
-        .and_then(|mut verifier| verifier.verify_oneshot(&der, data))
-        .foreign_err(|| MdocError::IdentifierList)
 }
 
 impl Claims {
