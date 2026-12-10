@@ -48,14 +48,14 @@ const EXPIRATION: Label = Label::Int(4);
 const NOT_BEFORE: Label = Label::Int(5);
 const ISSUED_AT: Label = Label::Int(6);
 const TOKEN_ID: Label = Label::Int(7);
-// ISO/IEC DIS 18013-5:2025 §12.3.6.4 assigns this label to the IdentifierList claim.
+// ISO/IEC DIS 18013-5:2026 §12.3.6.4 assigns this label to the IdentifierList claim.
 const IDENTIFIER_LIST: Label = Label::Int(65530);
 const STATUS_LIST: Label = Label::Int(65533);
 const TTL: Label = Label::Int(65534);
 
 /// An identifier-list token parsed from a binary CWT.
 ///
-/// ISO/IEC DIS 18013-5:2025 §12.3.6.3 defines the signed CWT requirements.
+/// ISO/IEC DIS 18013-5:2026 §12.3.6.3 defines the signed CWT requirements.
 /// Section 12.3.6.4 defines the `IdentifierList` claim.
 ///
 /// Verify it against an authenticated mdoc reference before relying on its contents.
@@ -69,7 +69,7 @@ pub struct ParsedIdentifierListToken {
 /// Timing claims from an identifier-list CWT.
 ///
 /// Timestamps are represented in whole seconds since the Unix epoch.
-/// ISO/IEC DIS 18013-5:2025 §12.3.6.3 requires `exp` and allows `ttl`.
+/// ISO/IEC DIS 18013-5:2026 §12.3.6.3 requires `exp` and allows `ttl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdentifierListTokenTiming {
     /// The time the token was issued.
@@ -85,7 +85,7 @@ pub struct IdentifierListTokenTiming {
 impl ParsedIdentifierListToken {
     /// Parses the header and claims of a binary `COSE_Sign1` identifier-list token.
     ///
-    /// ISO/IEC DIS 18013-5:2025 §§12.3.6.3 and 12.3.6.4 define the envelope
+    /// ISO/IEC DIS 18013-5:2026 §§12.3.6.3 and 12.3.6.4 define the envelope
     /// requirements and the list claim.
     ///
     /// Like `bh-status-list`, this parser requires timestamps encoded as unsigned
@@ -116,7 +116,7 @@ impl ParsedIdentifierListToken {
 
     /// Verifies the token for a previously authenticated mdoc and checks its revocation status.
     ///
-    /// ISO/IEC DIS 18013-5:2025 §12.3.6.2 defines the trust point for the protected
+    /// ISO/IEC DIS 18013-5:2026 §12.3.6.2 defines the trust point for the protected
     /// certificate chain. Sections 12.3.6.3 and 12.3.6.4 define the signed token
     /// and the revocation lookup. Verification checks the signature, exact URI,
     /// any audience claim, and validity at the supplied Unix time in seconds.
@@ -279,7 +279,7 @@ fn parse_chain(value: &Value, trust_point: &X509) -> Result<bhx5chain::X5Chain> 
         _ => return Err(invalid("Invalid x5chain encoding")),
     };
 
-    // ISO/IEC DIS 18013-5:2025 §12.3.6.2 requires the trust point to sign the last
+    // ISO/IEC DIS 18013-5:2026 §12.3.6.2 requires the trust point to sign the last
     // certificate as supplied. X5Chain::new can omit a trailing self-signed root.
     let top = certificates.last().expect("nonempty certificate list");
     let anchor_key = trust_point
@@ -375,7 +375,7 @@ fn verify_signature(
     signature: &[u8],
     data: &[u8],
 ) -> Result<bool> {
-    // ISO/IEC DIS 18013-5:2025 §12.3.6.3 specifies the permitted algorithm and curve pairs.
+    // ISO/IEC DIS 18013-5:2026 §12.3.6.3 specifies the permitted algorithm and curve pairs.
     if algorithm == Algorithm::EdDSA {
         if !matches!(key.id(), Id::ED25519 | Id::ED448) {
             return Err(invalid("Unsupported curve for EdDSA"));

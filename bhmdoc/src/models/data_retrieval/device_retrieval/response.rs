@@ -209,7 +209,7 @@ impl Document {
 
     /// Gets the MSO's identifier-list reference, if present.
     ///
-    /// See `IdentifierListInfo` in ISO/IEC DIS 18013-5:2025 §12.3.6.4.
+    /// See `IdentifierListInfo` in ISO/IEC DIS 18013-5:2026 §12.3.6.4.
     pub fn identifier_list(&self) -> Result<Option<IdentifierListReference>> {
         self.issuer_signed.identifier_list()
     }
@@ -379,7 +379,7 @@ impl IssuerSigned {
 
     /// Gets the MSO's identifier-list reference, if present.
     ///
-    /// See `IdentifierListInfo` in ISO/IEC DIS 18013-5:2025 §12.3.6.4.
+    /// See `IdentifierListInfo` in ISO/IEC DIS 18013-5:2026 §12.3.6.4.
     pub fn identifier_list(&self) -> Result<Option<IdentifierListReference>> {
         self.issuer_auth.identifier_list()
     }

@@ -245,7 +245,7 @@ impl IssuerAuth {
 
     /// Gets the MSO's identifier-list reference, if present.
     ///
-    /// ISO/IEC DIS 18013-5:2025 §12.3.6.4 defines this `IdentifierListInfo` structure.
+    /// ISO/IEC DIS 18013-5:2026 §12.3.6.4 defines this `IdentifierListInfo` structure.
     pub fn identifier_list(&self) -> Result<Option<IdentifierListReference>> {
         self.mso()?
             .status
@@ -414,7 +414,7 @@ pub struct MobileSecurityObject {
     doc_type: DocType,
     validity_info: ValidityInfo,
 
-    /// The optional revocation reference described in ISO/IEC DIS 18013-5:2025 §12.3.6.2.
+    /// The optional revocation reference described in ISO/IEC DIS 18013-5:2026 §12.3.6.2.
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<MsoStatus>,
 }

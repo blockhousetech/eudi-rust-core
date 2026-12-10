@@ -15,9 +15,11 @@
 
 //! Retrieval and verification of mdoc identifier lists.
 //!
-//! ISO/IEC DIS 18013-5:2025 §12.3.6 covers Mobile Security Object (MSO) revocation.
-//! Sections 12.3.6.2 through 12.3.6.4 define the MSO reference, the signed list token,
-//! and the identifier lookup. Annex D.6 provides examples. [ISO catalogue]
+//! ISO/IEC DIS 18013-5:2026 is the second-edition draft circulated for the
+//! January 2026 ballot. Section 12.3.6 covers Mobile Security Object (MSO)
+//! revocation. Sections 12.3.6.2 through 12.3.6.4 define the MSO reference,
+//! the signed list token, and the identifier lookup. Annex D.6 provides
+//! examples. [ISO catalogue]
 //!
 //! Use [`Verifier::verify_identifier_list_references`][crate::Verifier::verify_identifier_list_references]
 //! to authenticate a presentation and obtain its list references. Fetch a token with
@@ -43,10 +45,10 @@ pub use token::{IdentifierListTokenTiming, ParsedIdentifierListToken};
 
 /// HTTP media type and protected COSE type for identifier-list tokens.
 ///
-/// ISO/IEC DIS 18013-5:2025 §12.3.6.4 defines both values.
+/// ISO/IEC DIS 18013-5:2026 §12.3.6.4 defines both values.
 pub const IDENTIFIER_LIST_MEDIA_TYPE: &str = "application/identifierlist+cwt";
 
-/// The `IdentifierListInfo` structure defined in ISO/IEC DIS 18013-5:2025 §12.3.6.4.
+/// The `IdentifierListInfo` structure defined in ISO/IEC DIS 18013-5:2026 §12.3.6.4.
 ///
 /// It appears under `status.identifier_list` in the Mobile Security Object (MSO)
 /// as described in §12.3.6.2.
@@ -72,7 +74,7 @@ impl IdentifierListReference {
 
     /// Returns the DER-encoded list trust point supplied in the MSO, if present.
     ///
-    /// ISO/IEC DIS 18013-5:2025 §12.3.6.2 defines how the verifier uses this certificate.
+    /// ISO/IEC DIS 18013-5:2026 §12.3.6.2 defines how the verifier uses this certificate.
     pub fn certificate(&self) -> Option<&[u8]> {
         self.certificate.as_ref().map(|cert| cert.0.as_slice())
     }
@@ -80,7 +82,7 @@ impl IdentifierListReference {
 
 /// An identifier-list reference from a verified mdoc presentation.
 ///
-/// Under ISO/IEC DIS 18013-5:2025 §12.3.6.2, the trust point is the certificate
+/// Under ISO/IEC DIS 18013-5:2026 §12.3.6.2, the trust point is the certificate
 /// carried in the MSO reference or, when absent, the CA that signed the mdoc
 /// issuer's certificate. The reference also carries the verifier's client ID.
 #[derive(Clone, Debug)]
@@ -117,7 +119,7 @@ impl VerifiedIdentifierListReference {
 
     /// Fetches and parses a list token from the URI in the authenticated MSO.
     ///
-    /// The URI and list format are defined in ISO/IEC DIS 18013-5:2025 §12.3.6.4.
+    /// The URI and list format are defined in ISO/IEC DIS 18013-5:2026 §12.3.6.4.
     /// Call [`ParsedIdentifierListToken::verify_with_certificate`] to check revocation.
     pub async fn fetch(
         &self,
@@ -129,7 +131,7 @@ impl VerifiedIdentifierListReference {
 
     /// Fetches and verifies the list, then returns the credential's revocation status.
     ///
-    /// ISO/IEC DIS 18013-5:2025 §12.3.6.4 defines revocation by identifier membership.
+    /// ISO/IEC DIS 18013-5:2026 §12.3.6.4 defines revocation by identifier membership.
     /// Supply the current Unix time in seconds.
     pub async fn evaluate(
         &self,
@@ -144,7 +146,7 @@ impl VerifiedIdentifierListReference {
 
 /// Revocation status from an identifier-list check.
 ///
-/// ISO/IEC DIS 18013-5:2025 §12.3.6.4 defines the result of looking up an identifier
+/// ISO/IEC DIS 18013-5:2026 §12.3.6.4 defines the result of looking up an identifier
 /// in a verified list. [`Self::NoIdentifierList`] represents an absent reference
 /// under §12.3.6.1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

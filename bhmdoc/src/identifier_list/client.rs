@@ -23,7 +23,7 @@ use crate::Result;
 pub trait IdentifierListClient: Sync {
     /// Fetches the raw, decompressed token at the given URI.
     ///
-    /// ISO/IEC DIS 18013-5:2025 §12.3.6.4 specifies the media type and refers to
+    /// ISO/IEC DIS 18013-5:2026 §12.3.6.4 specifies the media type and refers to
     /// the [Token Status List HTTP response rules].
     ///
     /// An HTTP client should send a GET request with [`super::IDENTIFIER_LIST_MEDIA_TYPE`]

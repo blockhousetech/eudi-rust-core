@@ -58,7 +58,7 @@ pub struct VerifiedClaims {
 
 /// The verified claims of one document and its identifier-list status.
 ///
-/// The revocation result follows the identifier lookup in ISO/IEC DIS 18013-5:2025 §12.3.6.4.
+/// The revocation result follows the identifier lookup in ISO/IEC DIS 18013-5:2026 §12.3.6.4.
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct VerifiedIdentifierListClaims {
@@ -72,7 +72,7 @@ pub struct VerifiedIdentifierListClaims {
 
 /// The verified claims of one document and its authenticated identifier-list reference.
 ///
-/// ISO/IEC DIS 18013-5:2025 §§12.3.6.2 and 12.3.6.4 define the reference in the MSO.
+/// ISO/IEC DIS 18013-5:2026 §§12.3.6.2 and 12.3.6.4 define the reference in the MSO.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct VerifiedClaimsWithIdentifierList {
@@ -158,7 +158,7 @@ impl Verifier {
     /// Verifies the presented mdocs, then fetches and verifies their identifier lists.
     ///
     /// This method performs the optional MSO revocation check described in
-    /// ISO/IEC DIS 18013-5:2025 §12.3.6.1 using the identifier-list mechanism in §12.3.6.4.
+    /// ISO/IEC DIS 18013-5:2026 §12.3.6.1 using the identifier-list mechanism in §12.3.6.4.
     ///
     /// All documents are authenticated against `trust` and validated before any list is fetched.
     /// An absent identifier-list reference returns [`IdentifierListStatus::NoIdentifierList`].
@@ -210,7 +210,7 @@ impl Verifier {
     ///
     /// The arguments for presentation verification are the same as for [`Self::verify`].
     /// Issuer trust is required to establish the list signer's trust point under
-    /// ISO/IEC DIS 18013-5:2025 §12.3.6.2.
+    /// ISO/IEC DIS 18013-5:2026 §12.3.6.2.
     ///
     /// [`ParsedIdentifierListToken::verify_with_certificate`]:
     ///     crate::identifier_list::ParsedIdentifierListToken::verify_with_certificate
