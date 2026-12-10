@@ -13,7 +13,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+};
 
 use bh_jws_utils::{openssl_ec_pub_key_to_jwk, Es256Verifier, SignatureVerifier as _};
 use bh_status_list::UriBuf;
@@ -21,7 +24,7 @@ use bherror::traits::{ForeignBoxed as _, ForeignError as _, PropagateError as _}
 use ciborium::Value;
 use coset::{
     iana::{Algorithm, HeaderParameter},
-    AsCborValue as _, CoseSign1, Header, Label, ProtectedHeader, TaggedCborSerializable as _,
+    AsCborValue as _, CoseSign1, Header, ProtectedHeader, TaggedCborSerializable as _,
 };
 use der::{
     asn1::{AnyRef, BitStringRef, ObjectIdentifier, OctetStringRef},
@@ -39,19 +42,19 @@ use crate::{MdocError, Result};
 const CWT_TAG: u64 = 61;
 // The protected COSE `typ` header identifies the type of the entire token.
 // RFC 9596 §§2 and 4. https://www.rfc-editor.org/rfc/rfc9596.html#section-2
-const CWT_TYPE: Label = Label::Int(16);
-const X5CHAIN: Label = Label::Int(HeaderParameter::X5Chain as i64);
-const ISSUER: Label = Label::Int(1);
-const SUBJECT: Label = Label::Int(2);
-const AUDIENCE: Label = Label::Int(3);
-const EXPIRATION: Label = Label::Int(4);
-const NOT_BEFORE: Label = Label::Int(5);
-const ISSUED_AT: Label = Label::Int(6);
-const TOKEN_ID: Label = Label::Int(7);
+const CWT_TYPE: CborLabel = CborLabel::Int(16);
+const X5CHAIN: CborLabel = CborLabel::Int(HeaderParameter::X5Chain as i64);
+const ISSUER: CborLabel = CborLabel::Int(1);
+const SUBJECT: CborLabel = CborLabel::Int(2);
+const AUDIENCE: CborLabel = CborLabel::Int(3);
+const EXPIRATION: CborLabel = CborLabel::Int(4);
+const NOT_BEFORE: CborLabel = CborLabel::Int(5);
+const ISSUED_AT: CborLabel = CborLabel::Int(6);
+const TOKEN_ID: CborLabel = CborLabel::Int(7);
 // ISO/IEC DIS 18013-5:2026 §12.3.6.4 assigns this label to the IdentifierList claim.
-const IDENTIFIER_LIST: Label = Label::Int(65530);
-const STATUS_LIST: Label = Label::Int(65533);
-const TTL: Label = Label::Int(65534);
+const IDENTIFIER_LIST: CborLabel = CborLabel::Int(65530);
+const STATUS_LIST: CborLabel = CborLabel::Int(65533);
+const TTL: CborLabel = CborLabel::Int(65534);
 
 /// An identifier-list token parsed from a binary CWT.
 ///
@@ -189,7 +192,7 @@ struct Claims {
     subject: String,
     audiences: Option<Vec<String>>,
     timing: IdentifierListTokenTiming,
-    identifiers: BTreeSet<Vec<u8>>,
+    identifiers: HashSet<Vec<u8>>,
 }
 
 fn parse_token(bytes: &[u8]) -> Result<(CoseSign1, Value)> {
@@ -262,16 +265,11 @@ fn parse_token(bytes: &[u8]) -> Result<(CoseSign1, Value)> {
     Ok((token, chain))
 }
 
-fn cose_header(headers: BTreeMap<Label, Value>) -> Result<Header> {
+fn cose_header(headers: HashMap<CborLabel, Value>) -> Result<Header> {
     let entries = headers
         .into_iter()
-        .map(|(label, value)| {
-            label
-                .to_cbor_value()
-                .map(|key| (key, value))
-                .foreign_err(|| MdocError::IdentifierList)
-        })
-        .collect::<Result<_>>()?;
+        .map(|(label, value)| (label.into_value(), value))
+        .collect();
     Header::from_cbor_value(Value::Map(entries)).foreign_err(|| MdocError::IdentifierList)
 }
 
@@ -495,7 +493,7 @@ fn unsigned(value: &Value) -> Option<u64> {
     u64::try_from(value.as_integer()?).ok()
 }
 
-fn parse_identifiers(list: Value) -> Result<BTreeSet<Vec<u8>>> {
+fn parse_identifiers(list: Value) -> Result<HashSet<Vec<u8>>> {
     let mut list = unique_map(list, |key| {
         key.into_text()
             .map_err(|_| invalid("Identifier-list field names must be text"))
@@ -513,7 +511,7 @@ fn parse_identifiers(list: Value) -> Result<BTreeSet<Vec<u8>>> {
         .and_then(|value| value.into_map().ok())
         .ok_or_else(|| invalid("Missing or invalid identifiers map"))?;
 
-    let mut identifiers = BTreeSet::new();
+    let mut identifiers = HashSet::new();
     for (id, info) in entries {
         let id = id
             .into_bytes()
@@ -524,10 +522,9 @@ fn parse_identifiers(list: Value) -> Result<BTreeSet<Vec<u8>>> {
         let entries = info
             .into_map()
             .map_err(|_| invalid("IdentifierInfo must be a map"))?;
-        let mut keys = BTreeSet::new();
+        let mut keys = HashSet::new();
         for (key, _) in entries {
-            let key = Label::from_cbor_value(key).foreign_err(|| MdocError::IdentifierList)?;
-            if !keys.insert(key) {
+            if !keys.insert(CborLabel::parse(key)?) {
                 return Err(invalid("Duplicate IdentifierInfo key"));
             }
         }
@@ -548,22 +545,45 @@ fn decode(mut bytes: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
-fn label_map(value: Value) -> Result<BTreeMap<Label, Value>> {
-    unique_map(value, |key| {
-        Label::from_cbor_value(key).foreign_err(|| MdocError::IdentifierList)
-    })
+// coset::Label supports integer and text keys but does not implement Hash.
+#[derive(PartialEq, Eq, Hash)]
+enum CborLabel {
+    Int(i64),
+    Text(String),
 }
 
-fn unique_map<K: Ord>(
+impl CborLabel {
+    fn parse(value: Value) -> Result<Self> {
+        let label =
+            coset::Label::from_cbor_value(value).foreign_err(|| MdocError::IdentifierList)?;
+        Ok(match label {
+            coset::Label::Int(number) => Self::Int(number),
+            coset::Label::Text(text) => Self::Text(text),
+        })
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            Self::Int(number) => number.into(),
+            Self::Text(text) => text.into(),
+        }
+    }
+}
+
+fn label_map(value: Value) -> Result<HashMap<CborLabel, Value>> {
+    unique_map(value, CborLabel::parse)
+}
+
+fn unique_map<K: Eq + Hash>(
     value: Value,
     parse_key: impl Fn(Value) -> Result<K>,
-) -> Result<BTreeMap<K, Value>> {
+) -> Result<HashMap<K, Value>> {
     let entries = value
         .into_map()
         .map_err(|_| invalid("Expected a CBOR map"))?;
     // Reject duplicate keys before converting the CBOR map. RFC 8949 §5.6.
     // https://www.rfc-editor.org/rfc/rfc8949.html#section-5.6
-    let mut map = BTreeMap::new();
+    let mut map = HashMap::new();
     for (key, value) in entries {
         if map.insert(parse_key(key)?, value).is_some() {
             return Err(invalid("Duplicate CBOR map key"));
