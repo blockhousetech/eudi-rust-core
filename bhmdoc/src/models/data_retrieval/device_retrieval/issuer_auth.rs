@@ -432,6 +432,11 @@ struct MsoStatus {
 }
 
 /// The index and URI from the `StatusListInfo` referenced in ISO/IEC DIS 18013-5:2026 §12.3.6.5.
+///
+/// `bh-status-list` keeps its inner `StatusListPointer` type private. Its public
+/// [`StatusClaim`] already includes the `status_list` key. Since [`MsoStatus`] supplies
+/// that key, it uses this local type for the inner `idx` and `uri` fields.
+/// [`IssuerAuth::status`] converts the value back to a `StatusClaim` for callers.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StatusListReference {
     idx: u64,
