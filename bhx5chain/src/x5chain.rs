@@ -22,7 +22,7 @@ use openssl::{
     x509::{
         store::{X509Store, X509StoreBuilder},
         verify::X509VerifyFlags,
-        X509Ref, X509StoreContext, X509StoreContextRef, X509VerifyResult, X509,
+        X509Ref, X509StoreContext, X509VerifyResult, X509,
     },
 };
 
@@ -173,7 +173,7 @@ impl X5Chain {
     /// The root certificate **MUST BE** found in `trust`, including when the chain consists of a
     /// single self-signed certificate.
     pub fn verify_against_trusted_roots(&self, trust: &X509Trust) -> Result<()> {
-        self.verify_path(trust.0.iter().cloned(), X509VerifyFlags::empty(), |_| ())
+        self.verified_issuer(trust).map(|_| ())
     }
 
     /// Validate against trusted roots and return the leaf certificate's immediate issuer.
@@ -183,11 +183,7 @@ impl X5Chain {
     ///
     /// [RFC 5280 §6.1]: https://www.rfc-editor.org/rfc/rfc5280.html#section-6.1
     pub fn verified_issuer(&self, trust: &X509Trust) -> Result<Option<X509>> {
-        self.verify_path(trust.0.iter().cloned(), X509VerifyFlags::empty(), |ctx| {
-            ctx.chain()
-                .and_then(|path| path.get(1))
-                .map(X509Ref::to_owned)
-        })
+        self.verify_path(&trust.0, X509VerifyFlags::empty())
     }
 
     /// Validate a certificate chain up to the supplied trust point.
@@ -199,31 +195,36 @@ impl X5Chain {
     /// [OpenSSL verification flags]: https://docs.openssl.org/3.0/man3/X509_VERIFY_PARAM_set_flags/
     pub fn verify_against_trust_point(&self, trust_point: &X509) -> Result<()> {
         self.verify_path(
-            std::iter::once(trust_point.clone()),
+            std::slice::from_ref(trust_point),
             X509VerifyFlags::PARTIAL_CHAIN,
-            |_| (),
         )
+        .map(|_| ())
     }
 
-    fn verify_path<T>(
-        &self,
-        certificates: impl IntoIterator<Item = X509>,
-        flags: X509VerifyFlags,
-        on_success: impl FnOnce(&X509StoreContextRef) -> T,
-    ) -> Result<T> {
-        let intermediates = chain_to_stack(self.intermediates.clone())?;
-        let trust = certs_to_store(certificates, flags)?;
+    fn verify_path(&self, certificates: &[X509], flags: X509VerifyFlags) -> Result<Option<X509>> {
+        // Storing intermediates as a Vec lets X5Chain derive Debug, Clone, PartialEq and Eq.
+        // A Stack<X509> would prevent those derives, so clone the handles into a stack here.
+        let intermediates = chain_to_stack(self.intermediates.iter().cloned())?;
 
+        // Similarly, X509Trust keeps a Vec because X509Store lacks Debug and Clone.
+        let trust = certs_to_store(certificates.iter().cloned(), flags)?;
+
+        // OpenSSL takes the leaf separately and uses the stack as untrusted candidates
+        // for building the path. The stack need not include the leaf.
+        // See https://docs.openssl.org/master/man3/X509_STORE_CTX_new/
         let mut context = X509StoreContext::new().foreign_err(|| Error::X5Chain)?;
         let verified = context
             .init(&trust, &self.leaf, &intermediates, |ctx| {
-                clean_up_after_openssl(|| ctx.verify_cert()).map(|valid| {
-                    if valid {
-                        Ok(on_success(ctx))
-                    } else {
-                        Err((ctx.error_depth(), ctx.error()))
-                    }
-                })
+                if !clean_up_after_openssl(|| ctx.verify_cert())? {
+                    return Ok(Err((ctx.error_depth(), ctx.error())));
+                }
+
+                // OpenSSL releases the validated path when this closure returns.
+                let issuer = ctx
+                    .chain()
+                    .and_then(|path| path.get(1))
+                    .map(X509Ref::to_owned);
+                Ok(Ok(issuer))
             })
             .foreign_err(|| Error::X5Chain)?;
 
@@ -705,6 +706,34 @@ m0u5S+/UL3BnCba7Efw3lkBfTBkdKWgrdzEw
 
         // Chain cannot be empty
         X5Chain::new(Vec::new()).unwrap_err();
+        assert_empty_error_stack();
+    }
+
+    #[test]
+    fn test_verified_issuer_uses_the_validated_path() {
+        let [leaf, intermediate, root] = get_certs();
+        let trust = X509Trust::new(vec![root.clone()]);
+        let chain = X5Chain::new(vec![leaf, intermediate.clone()]).unwrap();
+        assert_eq!(
+            chain.verified_issuer(&trust).unwrap(),
+            Some(intermediate.clone())
+        );
+
+        let chain = X5Chain::new(vec![intermediate]).unwrap();
+        assert_eq!(chain.verified_issuer(&trust).unwrap(), Some(root.clone()));
+
+        let chain = X5Chain::new(vec![root]).unwrap();
+        assert_eq!(chain.verified_issuer(&trust).unwrap(), None);
+    }
+
+    #[test]
+    fn test_only_explicit_trust_points_allow_partial_chains() {
+        let [leaf, intermediate, root] = get_certs();
+        let chain = X5Chain::new(vec![leaf]).unwrap();
+        let trust = X509Trust::new(vec![intermediate.clone()]);
+        chain.verified_issuer(&trust).unwrap_err();
+        chain.verify_against_trust_point(&intermediate).unwrap();
+        chain.verify_against_trust_point(&root).unwrap_err();
         assert_empty_error_stack();
     }
 
