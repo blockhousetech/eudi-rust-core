@@ -56,7 +56,7 @@ fn base64_url_decode(payload: impl AsRef<[u8]>) -> std::result::Result<Vec<u8>, 
 }
 
 /// Compresses the given `payload` using `DEFLATE` with the `ZLIB` data format.
-fn compress_deflate_zlib(payload: impl AsRef<[u8]>) -> io::Result<Vec<u8>> {
+pub(crate) fn compress_deflate_zlib(payload: impl AsRef<[u8]>) -> io::Result<Vec<u8>> {
     // `Compression::best()` sets the highest possible compression level.
     let mut e = ZlibEncoder::new(Vec::new(), Compression::best());
     e.write_all(payload.as_ref())?;

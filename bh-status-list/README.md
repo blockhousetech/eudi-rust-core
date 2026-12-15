@@ -6,8 +6,9 @@ as defined in the [IETF Token Status List specification][1]
 ## Details
 
 The crate provides the `StatusList` struct that can be used to create and modify
-a status list and the `StatusListToken` struct used for generating the JWT
-containing the status list.
+a status list and the `jwt::StatusListToken` struct used for generating the JWT
+containing the status list. `cwt::StatusListToken` generates signed CWTs using
+the same status list and signing backend.
 
 ## Verifying lists
 

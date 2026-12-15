@@ -8,6 +8,18 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ## [Unreleased]
 
+### Added
+
+- Issue signed CWT status lists through `cwt::StatusListToken::new`, with binary
+  output from `as_bytes` or `into_bytes` and a protected signing certificate chain.
+
+### Removed
+
+- Remove crate-root re-exports of `StatusListToken`, `StatusListTokenClaims`,
+  and `StatusListTokenHeader` now that both JWT and CWT provide a
+  `StatusListToken` type. Import JWT types from `bh_status_list::jwt` and the
+  CWT token from `bh_status_list::cwt` to select the format explicitly.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added
