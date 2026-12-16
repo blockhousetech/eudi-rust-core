@@ -27,17 +27,19 @@
 //! multiple credentials, where each credential contains an URI to fetch a
 //! Status List and an index of its status on that list.
 //!
-//! The crate issues JWT Status List Tokens and verifies JWT and signed CWT
-//! Status List Tokens.
+//! The crate issues and verifies JWT and signed CWT Status List Tokens.
 //!
 //! # Details
 //!
 //! The main data structures available in the crate are the [`StatusList`],
-//! [`StatusListInternal`], [`StatusClaim`] and [`StatusListToken`]. The
-//! [`StatusList`] and [`StatusListInternal`] structs are used to create and
-//! manage the Status List, while the [`StatusListToken`] struct is used to
-//! create and manage the Status List Token while [`StatusClaim`] represents a
-//! single status claim within a Status List.
+//! [`StatusListInternal`], [`StatusClaim`], [`jwt::StatusListToken`], and
+//! [`cwt::StatusListToken`].
+//!
+//! The [`StatusList`] and [`StatusListInternal`] structs are used to create and
+//! manage the Status List. [`jwt::StatusListToken`] issues JWT tokens, and
+//! [`cwt::StatusListToken`] issues signed CWT tokens with a protected signing
+//! certificate chain. [`StatusClaim`] represents a single status claim within
+//! a Status List.
 //!
 //! The trait [`StatusListClient`] is provided to allow the user to implement
 //! their own client to fetch the Status List from a given URI.
@@ -58,13 +60,14 @@
 //!
 //! # Example
 //!
-//! Construct a [`StatusList`], [`StatusListToken`], implement a dummy
+//! Construct a [`StatusList`], [`jwt::StatusListToken`], implement a dummy
 //! [`StatusListClient`] and verify a [`StatusClaim`].
 //! ```
 //! use bh_jws_utils::{Es256Signer, Es256Verifier};
 //! use bh_status_list::{UriBuf, StatusBits, StatusList,
 //!  StatusListInternal, StatusClaim, StatusListResponse,
-//!  StatusListToken, StatusListTokenClaims, StatusListClient};
+//!  StatusListClient};
+//! use bh_status_list::jwt::{StatusListToken, StatusListTokenClaims};
 //!
 //!
 //! // Struct representing our dummy client
@@ -153,9 +156,9 @@
 //! [1]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21
 
 pub mod client;
-mod cwt;
+pub mod cwt;
 mod error;
-mod jwt;
+pub mod jwt;
 mod status_list;
 mod utils;
 mod vc_claim;
@@ -167,7 +170,6 @@ pub use client::{
 };
 pub use error::{Error, Result};
 pub use iref::{InvalidUri, UriBuf};
-pub use jwt::{StatusListToken, StatusListTokenClaims, StatusListTokenHeader};
 pub use status_list::{StatusBits, StatusList, StatusListInternal};
 pub use vc_claim::StatusClaim;
 

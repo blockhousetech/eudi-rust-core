@@ -17,7 +17,10 @@ use bh_jws_utils::{jwt, JwtSigner};
 use bherror::traits::{ForeignBoxed as _, ForeignError as _};
 use serde::de::DeserializeOwned;
 
-use crate::{token, Error, Result, StatusListTokenClaims, StatusListTokenHeader};
+use crate::{
+    jwt::{StatusListTokenClaims, StatusListTokenHeader},
+    token, Error, Result,
+};
 
 /// Signs a Status List JWT Token.
 ///

@@ -22,19 +22,24 @@
 
 use std::collections::BTreeMap;
 
-use bh_jws_utils::{JwkPublic, SignatureVerifier, SigningAlgorithm};
-use bherror::traits::{ForeignBoxed as _, ForeignError as _, PropagateError as _};
+use bh_jws_utils::{HasX5Chain, JwkPublic, SignatureVerifier, SigningAlgorithm};
+use bherror::traits::{
+    ErrorContext as _, ForeignBoxed as _, ForeignError as _, PropagateError as _,
+};
 use bhx5chain::X5Chain;
 use coset::{
     cbor::value::Value,
     iana::{self, CwtClaimName, EnumI64 as _},
-    Algorithm, AsCborValue as _, CborSerializable as _, CoseSign1, Header, Label,
+    Algorithm, AsCborValue as _, CborSerializable as _, CoseSign1, CoseSign1Builder, Header, Label,
     TaggedCborSerializable as _,
 };
 use iref::Uri;
 
 use crate::{
-    utils::claims::{validate_claims, validate_validity_period},
+    utils::{
+        claims::{validate_claims, validate_validity_period},
+        compress_deflate_zlib,
+    },
     Error, Result, StatusBits, StatusList, StatusListTokenTiming, UriBuf,
     STATUS_LIST_CWT_MEDIA_TYPE,
 };
@@ -46,6 +51,191 @@ const COAP_CONTENT_FORMAT: i128 = 279;
 const STATUS_LIST_CLAIM: Label = Label::Int(65533);
 const TTL_CLAIM: Label = Label::Int(65534);
 const CWT_TAG: u64 = 61;
+
+/// A signed CWT Status List Token in binary, tagged `COSE_Sign1` format.
+///
+/// The token includes the signer's certificate chain in the protected header.
+/// Serve its bytes with [`STATUS_LIST_CWT_MEDIA_TYPE`].
+pub struct StatusListToken(Vec<u8>);
+
+impl StatusListToken {
+    /// Creates a signed CWT Status List Token using the supplied signing backend.
+    ///
+    /// The CBOR payload contains the required `sub`, `iat`, and `status_list`
+    /// claims from [Token Status List draft -21 §5.2][cwt]. This constructor
+    /// additionally includes the `iss` claim (CBOR label 1), defined in
+    /// [RFC 8392 §3.1.1][issuer]. Optional `exp` and `ttl` claims follow the
+    /// Status List specification, `nbf` follows [RFC 8392 §3.1.5][not-before].
+    ///
+    /// The list contains `bits`, a DEFLATE-compressed `lst` byte string in ZLIB
+    /// format, and `aggregation_uri` when present in `status_list`, as defined
+    /// in [Token Status List draft -21 §4.3][status-list].
+    ///
+    /// The protected header includes the signing algorithm, the type
+    /// `application/statuslist+cwt`, and the signer's certificate chain in the
+    /// `x5chain` parameter, with the leaf certificate first ([RFC 9360 §2][x5chain]).
+    ///
+    /// The result is a binary [`COSE_Sign1`][cose-sign1] with CBOR tag 18 and an
+    /// embedded payload, without an outer CWT tag 61. Retrieve its bytes through
+    /// [`Self::as_bytes`] or [`Self::into_bytes`] and serve them with
+    /// [`STATUS_LIST_CWT_MEDIA_TYPE`].
+    ///
+    /// # Arguments
+    ///
+    /// - `iss`: URI identifying the issuer of the Status List Token.
+    /// - `sub`: URI of this Status List Token. It must match the status list URI
+    ///   in the credentials that reference this list.
+    /// - `timing`: Issue time (`iat`) and optional expiration (`exp`), earliest
+    ///   acceptance time (`nbf`), and cache lifetime (`ttl`). Timestamps are
+    ///   unsigned whole seconds since the Unix epoch. `ttl` is a positive
+    ///   duration in seconds. Claims set to `None` are omitted.
+    /// - `status_list`: Status values and optional aggregation URI to include.
+    /// - `signer`: Signing backend with a certificate chain corresponding to
+    ///   its signing key.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidTokenClaims`] if `ttl` is zero.
+    /// - [`Error::Compression`] if the status list cannot be compressed.
+    /// - [`Error::InvalidSignerCertificate`] if the certificate chain is empty
+    ///   or its certificates cannot be encoded as DER.
+    /// - [`Error::TokenSigningFailed`] if CBOR encoding or signing fails.
+    ///
+    /// [cwt]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-5.2
+    /// [issuer]: https://www.rfc-editor.org/rfc/rfc8392.html#section-3.1.1
+    /// [not-before]: https://www.rfc-editor.org/rfc/rfc8392.html#section-3.1.5
+    /// [status-list]: https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-21#section-4.3
+    /// [x5chain]: https://www.rfc-editor.org/rfc/rfc9360.html#section-2
+    /// [cose-sign1]: https://www.rfc-editor.org/rfc/rfc9052.html#section-4.2
+    pub fn new(
+        iss: &Uri,
+        sub: &Uri,
+        timing: StatusListTokenTiming,
+        status_list: &StatusList,
+        signer: &(impl HasX5Chain + ?Sized),
+    ) -> Result<Self> {
+        validate_claims(sub, sub, Some(iss.as_str()), timing.ttl, false)
+            .ctx(|| "invalid claims for CWT issuance")?;
+
+        let algorithm = match signer.algorithm() {
+            SigningAlgorithm::Es256 => iana::Algorithm::ES256,
+            SigningAlgorithm::Es384 => iana::Algorithm::ES384,
+            SigningAlgorithm::Es512 => iana::Algorithm::ES512,
+            SigningAlgorithm::Ps256 => iana::Algorithm::PS256,
+            SigningAlgorithm::Ps384 => iana::Algorithm::PS384,
+            SigningAlgorithm::Ps512 => iana::Algorithm::PS512,
+        };
+
+        let certificates = signer
+            .x5chain()
+            .as_bytes()
+            .with_err(|| Error::InvalidSignerCertificate)
+            .ctx(|| "unable to encode the CWT signer's x5chain certificates as DER")?;
+
+        let chain = match certificates.as_slice() {
+            [] => {
+                return Err(bherror::Error::root(Error::InvalidSignerCertificate)
+                    .ctx("CWT signer's x5chain certificate chain is empty"));
+            }
+            [certificate] => Value::Bytes(certificate.clone()),
+            _ => Value::Array(certificates.into_iter().map(Value::Bytes).collect()),
+        };
+
+        let protected = Header {
+            alg: Some(Algorithm::Assigned(algorithm)),
+            rest: vec![
+                (
+                    TYPE_HEADER,
+                    Value::Text(STATUS_LIST_CWT_MEDIA_TYPE.to_owned()),
+                ),
+                (X5CHAIN_HEADER, chain),
+            ],
+            ..Default::default()
+        };
+
+        let compressed = compress_deflate_zlib(status_list.lst())
+            .foreign_err(|| Error::Compression)
+            .ctx(|| "unable to compress the CWT status_list.lst claim using ZLIB")?;
+
+        let mut list = vec![
+            (
+                Value::Text("bits".to_owned()),
+                (status_list.bits() as u8).into(),
+            ),
+            (Value::Text("lst".to_owned()), Value::Bytes(compressed)),
+        ];
+
+        if let Some(uri) = status_list.aggregation_uri() {
+            list.push((
+                Value::Text("aggregation_uri".to_owned()),
+                Value::Text(uri.to_string()),
+            ));
+        }
+
+        let mut claims = vec![
+            (
+                CwtClaimName::Iss.to_i64().into(),
+                Value::Text(iss.to_string()),
+            ),
+            (
+                CwtClaimName::Sub.to_i64().into(),
+                Value::Text(sub.to_string()),
+            ),
+            (CwtClaimName::Iat.to_i64().into(), timing.iat.into()),
+            (
+                STATUS_LIST_CLAIM
+                    .to_cbor_value()
+                    .foreign_err(|| Error::TokenSigningFailed)
+                    .ctx(|| "unable to encode the CWT status_list claim label as CBOR")?,
+                Value::Map(list),
+            ),
+        ];
+
+        if let Some(exp) = timing.exp {
+            claims.push((CwtClaimName::Exp.to_i64().into(), exp.into()));
+        }
+        if let Some(nbf) = timing.nbf {
+            claims.push((CwtClaimName::Nbf.to_i64().into(), nbf.into()));
+        }
+        if let Some(ttl) = timing.ttl {
+            claims.push((
+                TTL_CLAIM
+                    .to_cbor_value()
+                    .foreign_err(|| Error::TokenSigningFailed)
+                    .ctx(|| "unable to encode the CWT ttl claim label as CBOR")?,
+                ttl.into(),
+            ));
+        }
+
+        let payload = Value::Map(claims)
+            .to_vec()
+            .foreign_err(|| Error::TokenSigningFailed)
+            .ctx(|| "unable to serialize the CWT claims as a CBOR payload")?;
+
+        let encoded = CoseSign1Builder::new()
+            .protected(protected)
+            .payload(payload)
+            .try_create_signature(&[], |message| signer.sign(message))
+            .foreign_boxed_err(|| Error::TokenSigningFailed)
+            .ctx(|| "unable to sign the CWT COSE_Sign1 message")?
+            .build()
+            .to_tagged_vec()
+            .foreign_err(|| Error::TokenSigningFailed)
+            .ctx(|| "unable to serialize the signed CWT as a tagged COSE_Sign1 token")?;
+
+        Ok(Self(encoded))
+    }
+
+    /// Borrows the binary, tagged `COSE_Sign1` token.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Consumes the token and returns its binary, tagged `COSE_Sign1` bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
 
 /// Parsed CWT Status List Token from a fetched response.
 pub(crate) struct CwtStatusListToken {
@@ -384,14 +574,109 @@ fn unsigned(value: Value) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use bh_jws_utils::{Es256Signer, Es256Verifier, Signer as _};
+    use bh_jws_utils::{Es256Signer, Es256SignerWithChain, Es256Verifier, Signer, SignerWithChain};
     use bhx5chain::Builder;
     use coset::{CoseSign1Builder, HeaderBuilder};
 
     use super::*;
-    use crate::{StatusClaim, StatusListClient, StatusListResponse};
+    use crate::{StatusClaim, StatusListClient, StatusListInternal, StatusListResponse};
 
     const URI: &str = "https://example.com/statuslists/1";
+    const ISSUER: &str = "https://example.com/issuer";
+
+    fn signer_with_chain() -> Es256SignerWithChain {
+        let signer = Es256Signer::generate("kid".into()).unwrap();
+        let chain = Builder::dummy()
+            .generate_x5chain(&signer.public_key_pem().unwrap(), None)
+            .unwrap();
+
+        SignerWithChain::new(signer, chain).unwrap()
+    }
+
+    #[test]
+    fn issues_cwt_with_single_or_multiple_certificates() {
+        let signer = signer_with_chain();
+        let chain = signer.certificate_chain();
+        let leaf_only = X5Chain::new(vec![chain.leaf_certificate().clone()]).unwrap();
+
+        let issuer = ISSUER.parse::<UriBuf>().unwrap();
+        let uri = URI.parse::<UriBuf>().unwrap();
+
+        let mut list = StatusListInternal::new(StatusBits::Two, None);
+        for status in 0..4 {
+            list.push(status).unwrap();
+        }
+
+        let timing = StatusListTokenTiming {
+            iat: 100,
+            nbf: None,
+            exp: None,
+            ttl: None,
+        };
+
+        for chain in [leaf_only, chain.clone()] {
+            let certificates = chain.as_bytes().unwrap();
+            let signer = SignerWithChain::new(&signer, chain.clone()).unwrap();
+
+            let issued =
+                StatusListToken::new(&issuer, &uri, timing, list.status_list(), &signer).unwrap();
+            let message = CoseSign1::from_tagged_slice(issued.as_bytes()).unwrap();
+
+            assert_eq!(
+                message.protected.header.alg,
+                Some(Algorithm::Assigned(iana::Algorithm::ES256))
+            );
+            assert_eq!(message.unprotected, Header::default());
+            assert_eq!(
+                header_value(&message.protected.header, &TYPE_HEADER),
+                Some(&Value::Text(STATUS_LIST_CWT_MEDIA_TYPE.into()))
+            );
+
+            let expected_chain = if certificates.len() == 1 {
+                Value::Bytes(certificates[0].clone())
+            } else {
+                Value::Array(certificates.into_iter().map(Value::Bytes).collect())
+            };
+            assert_eq!(
+                header_value(&message.protected.header, &X5CHAIN_HEADER),
+                Some(&expected_chain)
+            );
+
+            let claims =
+                cbor_map(Value::from_slice(message.payload.as_ref().unwrap()).unwrap()).unwrap();
+
+            assert_eq!(claims.len(), 4);
+            assert_eq!(
+                claims.get(&Label::Int(1)),
+                Some(&Value::Text(ISSUER.into()))
+            );
+            assert_eq!(claims.get(&Label::Int(2)), Some(&Value::Text(URI.into())));
+            assert_eq!(claims.get(&Label::Int(6)), Some(&Value::from(100)));
+            assert!(claims.get(&Label::Int(65533)).unwrap().is_map());
+
+            let parsed = StatusListResponse::Cwt(issued.into_bytes())
+                .parse()
+                .unwrap();
+
+            assert_eq!(parsed.timing(), timing);
+
+            for index in 0..4 {
+                let status = parsed
+                    .verify_with_certificate(
+                        &StatusClaim::new(uri.clone(), index),
+                        100,
+                        &Es256Verifier,
+                        |presented_chain| -> Result<()> {
+                            assert_eq!(presented_chain, &chain);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+
+                assert_eq!(status, index as u8);
+            }
+        }
+    }
 
     fn claims() -> Vec<(Value, Value)> {
         vec![
