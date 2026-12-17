@@ -19,13 +19,30 @@ ISO/IEC DIS 18013-5:2026 §12.3.6.2 covers the MSO reference and its trust point
 §12.3.6.3 covers the signed token, and §12.3.6.4 covers the list format and
 revocation lookup. Annex D.6 provides examples. [ISO catalogue][6]
 
-For mdocs with an identifier-list reference, `Verifier::verify_with_identifier_lists`
-authenticates the presentation, fetches the list, and returns a revocation
-status for each document. Supply your own `IdentifierListClient` to retrieve
-the list.
+`Verifier::verify` returns the optional identifier-list reference in
+`VerifiedClaims::identifier_list` without fetching the list. To check a document
+for revocation, supply your own `IdentifierListClient` and call
+`reference.evaluate(&client, now).await?`. A successful check returns
+`IdentifierListStatus::Revoked` or `IdentifierListStatus::NotRevoked`.
 
-To manage caching yourself, call `Verifier::verify_identifier_list_references`
-and use the authenticated reference on each returned document. Use
+The certificate in the signed MSO takes precedence. If the MSO omits it,
+the verifier uses the document signer's immediate issuer. With configured
+trust, this issuer must come from the validated path. If neither certificate
+is available, `evaluate()` fails before fetching the list.
+
+With `trust: None`, the verifier checks the supplied document chain's
+signatures and uses the immediate issuer if supplied. If both certificates
+are absent, it checks the token signature using the list's own protected
+`x5chain` and still checks the URI, audience and validity period. A conflicting
+certificate always fails verification.
+
+**Without issuer trust, an unrelated signer can supply a correctly signed
+list when the document provides no binding certificate.** The document's
+`x5chain` is unprotected and an intermediary can omit the issuer certificate.
+Only use this mode when unauthenticated results are acceptable. Enforce the
+client's URI policy before sending requests or following redirects.
+
+To manage caching yourself, use
 `reference.fetch(&client).await?` to fetch a parsed token you can keep in
 memory, or use `ParsedIdentifierListToken::parse` with CWT bytes from your cache.
 
@@ -34,10 +51,8 @@ let status = token.verify_with_certificate(reference, now)?;
 let timing = token.timing();
 ```
 
-Verification binds the list signer to the certificate designated by the signed
-MSO or to the CA that signed the mdoc's issuer certificate. Verify the token
-for each reference before using its status or timing claims. Use `iat` for
-freshness checks and `exp`, `ttl`, and the fetch time to schedule cache
+Verify the token for each reference before using its status or timing claims.
+Use `iat` for freshness checks and `exp`, `ttl`, and the fetch time to schedule cache
 refreshes. [Token Status List draft, §8.3][5]
 
 Identifier-list verification supports ES256 with P-256. Timestamp claims

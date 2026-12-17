@@ -18,14 +18,10 @@
 use bh_jws_utils::{JwkPublic, SignatureVerifier, SigningAlgorithm};
 use bh_status_list::StatusClaim;
 use bhx5chain::X509Trust;
-use openssl::x509::X509;
 use rand::Rng;
 
 use crate::{
-    identifier_list::{
-        IdentifierListClient, IdentifierListReference, IdentifierListStatus,
-        VerifiedIdentifierListReference,
-    },
+    identifier_list::IdentifierList,
     models::{
         data_retrieval::{common::DocType, device_retrieval::response::Document, Claims},
         DeviceResponse,
@@ -54,32 +50,9 @@ pub struct VerifiedClaims {
     /// The pointer to the status of the credential within the corresponding
     /// status list.
     pub status: Option<StatusClaim>,
-}
 
-/// The verified claims of one document and its identifier-list status.
-///
-/// The revocation result follows the identifier lookup in ISO/IEC DIS 18013-5:2026 §12.3.6.4.
-#[derive(Debug, PartialEq)]
-#[non_exhaustive]
-pub struct VerifiedIdentifierListClaims {
-    /// Claims extracted from the verified document.
-    pub claims: VerifiedClaims,
-    /// The issuer-signed identifier-list reference, if present in the MSO.
-    pub identifier_list: Option<IdentifierListReference>,
-    /// Result of evaluating the document's identifier-list reference.
-    pub identifier_list_status: IdentifierListStatus,
-}
-
-/// The verified claims of one document and its authenticated identifier-list reference.
-///
-/// ISO/IEC DIS 18013-5:2026 §§12.3.6.2 and 12.3.6.4 define the reference in the MSO.
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct VerifiedClaimsWithIdentifierList {
-    /// The verified mdoc claims.
-    pub claims: VerifiedClaims,
-    /// The identifier-list reference, if present in the authenticated MSO.
-    pub identifier_list: Option<VerifiedIdentifierListReference>,
+    /// The MSO's optional identifier-list reference for a separate revocation check.
+    pub identifier_list: Option<IdentifierList>,
 }
 
 impl Verifier {
@@ -122,16 +95,16 @@ impl Verifier {
     /// the `jwk_public` argument **MUST BE** the [`Verifier`]'s public JWK used
     /// to encrypt the response. Otherwise, it **MUST BE** [`None`].
     ///
-    /// Revocation checks are separate from this method. For identifier lists, use
-    /// [`Self::verify_with_identifier_lists`] to verify the presentation and check
-    /// revocation in one call, or use [`Self::verify_identifier_list_references`]
-    /// to obtain authenticated references for a separate list check.
+    /// This method does not fetch lists or check revocation. Call
+    /// [`IdentifierList::evaluate`] on a returned reference to check revocation.
+    /// Without `trust`, evaluation checks the list signature and any available
+    /// issuer relationship, but cannot establish the authenticity of the issuer.
+    /// See [`IdentifierList`] for the behavior when no issuer certificate is available.
     ///
     /// # Error
     ///
-    /// An error is returned if the provided [`DeviceResponse`] does not contain
-    /// any [`Document`]s or if there was an error during the verification
-    /// process.
+    /// Returns an error if the response contains no documents, verification
+    /// fails, or an explicit identifier-list certificate cannot be parsed.
     pub fn verify<'a>(
         self,
         device_response: DeviceResponse,
@@ -140,125 +113,12 @@ impl Verifier {
         trust: Option<&X509Trust>,
         get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
     ) -> Result<Vec<VerifiedClaims>> {
-        self.verify_documents(
-            device_response,
-            current_time,
-            jwk_public,
-            trust,
-            get_signature_verifier,
-        )
-        .and_then(|documents| {
-            documents
-                .into_iter()
-                .map(|(document, _)| document_into_claims(document))
-                .collect()
-        })
-    }
-
-    /// Verifies the presented mdocs, then fetches and verifies their identifier lists.
-    ///
-    /// This method performs the optional MSO revocation check described in
-    /// ISO/IEC DIS 18013-5:2026 §12.3.6.1 using the identifier-list mechanism in §12.3.6.4.
-    ///
-    /// All documents are authenticated against `trust` and validated before any list is fetched.
-    /// An absent identifier-list reference returns [`IdentifierListStatus::NoIdentifierList`].
-    /// A referenced list that cannot be fetched or validated is an error. A verified revocation
-    /// is returned as [`IdentifierListStatus::Revoked`] for the caller to act on.
-    /// An audience claim in a list token is checked against this verifier's client ID.
-    ///
-    /// The arguments for presentation verification are the same as for [`Self::verify`].
-    pub async fn verify_with_identifier_lists<'a>(
-        self,
-        device_response: DeviceResponse,
-        current_time: u64,
-        jwk_public: Option<&JwkPublic>,
-        trust: &X509Trust,
-        get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
-        client: &impl IdentifierListClient,
-    ) -> Result<Vec<VerifiedIdentifierListClaims>> {
-        let documents = self.verify_identifier_list_references(
-            device_response,
-            current_time,
-            jwk_public,
-            trust,
-            get_signature_verifier,
-        )?;
-
-        let mut results = Vec::with_capacity(documents.len());
-        for document in documents {
-            let (identifier_list_status, identifier_list) = match document.identifier_list {
-                Some(reference) => {
-                    let status = reference.evaluate(client, current_time).await?;
-                    (status, Some(reference.reference().clone()))
-                }
-                None => (IdentifierListStatus::NoIdentifierList, None),
-            };
-            results.push(VerifiedIdentifierListClaims {
-                claims: document.claims,
-                identifier_list,
-                identifier_list_status,
-            });
-        }
-        Ok(results)
-    }
-
-    /// Verifies the presented mdocs and returns their authenticated identifier-list references.
-    ///
-    /// To check revocation, fetch a token with [`VerifiedIdentifierListReference::fetch`]
-    /// or use a cached token. Then call [`ParsedIdentifierListToken::verify_with_certificate`]
-    /// with the authenticated reference.
-    ///
-    /// The arguments for presentation verification are the same as for [`Self::verify`].
-    /// Issuer trust is required to establish the list signer's trust point under
-    /// ISO/IEC DIS 18013-5:2026 §12.3.6.2.
-    ///
-    /// [`ParsedIdentifierListToken::verify_with_certificate`]:
-    ///     crate::identifier_list::ParsedIdentifierListToken::verify_with_certificate
-    pub fn verify_identifier_list_references<'a>(
-        self,
-        device_response: DeviceResponse,
-        current_time: u64,
-        jwk_public: Option<&JwkPublic>,
-        trust: &X509Trust,
-        get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
-    ) -> Result<Vec<VerifiedClaimsWithIdentifierList>> {
-        self.verify_documents(
-            device_response,
-            current_time,
-            jwk_public,
-            Some(trust),
-            get_signature_verifier,
-        )?
-        .into_iter()
-        .map(|(document, issuer)| {
-            let identifier_list = document
-                .identifier_list()?
-                .map(|reference| {
-                    VerifiedIdentifierListReference::new(reference, issuer, &self.client_id)
-                })
-                .transpose()?;
-            Ok(VerifiedClaimsWithIdentifierList {
-                claims: document_into_claims(document)?,
-                identifier_list,
-            })
-        })
-        .collect()
-    }
-
-    fn verify_documents<'a>(
-        &self,
-        device_response: DeviceResponse,
-        current_time: u64,
-        jwk_public: Option<&JwkPublic>,
-        trust: Option<&X509Trust>,
-        get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
-    ) -> Result<Vec<(Document, Option<X509>)>> {
         device_response
             .into_documents()
             .ok_or_else(|| bherror::Error::root(MdocError::EmptyDeviceResponse))?
             .into_iter()
             .map(|document| {
-                self.verify_document(
+                self.document_verify_into_claims(
                     document,
                     jwk_public,
                     trust,
@@ -274,14 +134,15 @@ impl Verifier {
         &self.nonce
     }
 
-    fn verify_document<'a>(
+    /// Verifies a document and extracts its claims and revocation references.
+    fn document_verify_into_claims<'a>(
         &self,
         document: Document,
         jwk_public: Option<&JwkPublic>,
         trust: Option<&X509Trust>,
         get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
         current_time: u64,
-    ) -> Result<(Document, Option<X509>)> {
+    ) -> Result<VerifiedClaims> {
         let issuer = document.verify(
             &self.client_id,
             &self.response_uri,
@@ -293,16 +154,20 @@ impl Verifier {
 
         document.validate(current_time)?;
 
-        Ok((document, issuer))
-    }
-}
+        let identifier_list = document
+            .identifier_list()?
+            .map(|reference| {
+                IdentifierList::new(reference, issuer, trust.is_some(), &self.client_id)
+            })
+            .transpose()?;
 
-fn document_into_claims(document: Document) -> Result<VerifiedClaims> {
-    Ok(VerifiedClaims {
-        doc_type: document.doc_type().clone(),
-        status: document.status()?,
-        claims: document.into_claims(),
-    })
+        Ok(VerifiedClaims {
+            doc_type: document.doc_type().clone(),
+            status: document.status()?,
+            identifier_list,
+            claims: document.into_claims(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +199,7 @@ mod tests {
                 HashMap::from([("lastName".into(), "Doe".into())]),
             )])),
             status: None,
+            identifier_list: None,
         }];
 
         let trust = issuer_x509_trust();
@@ -386,6 +252,7 @@ mod tests {
                 HashMap::from([("lastName".into(), "Doe".into())]),
             )])),
             status: None,
+            identifier_list: None,
         }];
 
         // every Issuer is trusted (`trust` not provided)
@@ -423,6 +290,7 @@ mod tests {
                 "https://example.com/status-list".parse().unwrap(),
                 74,
             )),
+            identifier_list: None,
         }];
 
         // every Issuer is trusted (`trust` not provided)
@@ -458,6 +326,7 @@ mod tests {
                 HashMap::from([("lastName".into(), "Doe".into())]),
             )])),
             status: None,
+            identifier_list: None,
         }];
 
         // every Issuer is trusted (`trust` not provided)

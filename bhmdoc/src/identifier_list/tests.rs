@@ -49,7 +49,7 @@ use crate::{
         DeviceRequest, DeviceResponse, DocRequest,
     },
     utils::test::{device_signer, dummy_device_key, validity_info},
-    verifier::VerifiedIdentifierListClaims,
+    verifier::VerifiedClaims,
     Device, Issuer, Verifier,
 };
 
@@ -159,8 +159,7 @@ fn reference_fields(id: &[u8], certificate: Option<&TestCertificate>) -> Value {
 
 fn verify_token(bytes: &[u8], trust_point: &X509) -> Result<IdentifierListStatus> {
     let reference = reference_fields(ID, None).deserialized().unwrap();
-    let reference =
-        VerifiedIdentifierListReference::new(reference, Some(trust_point.clone()), "client")?;
+    let reference = IdentifierList::new(reference, Some(trust_point.clone()), true, "client")?;
     ParsedIdentifierListToken::parse(bytes)?.verify_with_certificate(&reference, 150)
 }
 
@@ -480,22 +479,6 @@ impl Client {
             ..Self::default()
         }
     }
-
-    fn verify(
-        &self,
-        response: DeviceResponse,
-        now: u64,
-        trust: &X509Trust,
-    ) -> Result<Vec<VerifiedIdentifierListClaims>> {
-        tokio_test::block_on(verifier().verify_with_identifier_lists(
-            response,
-            now,
-            None,
-            trust,
-            |_| Some(&Es256Verifier),
-            self,
-        ))
-    }
 }
 
 impl IdentifierListClient for Client {
@@ -506,12 +489,17 @@ impl IdentifierListClient for Client {
     }
 }
 
-fn verifier() -> Verifier {
+fn verify(
+    response: DeviceResponse,
+    now: u64,
+    trust: Option<&X509Trust>,
+) -> Result<Vec<VerifiedClaims>> {
     Verifier::from_parts(
         "client".to_owned(),
         "response".to_owned(),
         "nonce".to_owned(),
     )
+    .verify(response, now, None, trust, |_| Some(&Es256Verifier))
 }
 
 fn now() -> u64 {
@@ -531,10 +519,7 @@ fn verifies_cached_token_for_each_authenticated_reference() {
     let references =
         [(&issuer, ID), (&issuer, &[0x42]), (&other_issuer, ID)].map(|(issuer, id)| {
             let response = presentation(issuer, Some(reference_fields(id, None)), false, now);
-            verifier()
-                .verify_identifier_list_references(response, now, None, &trust, |_| {
-                    Some(&Es256Verifier)
-                })
+            verify(response, now, Some(&trust))
                 .unwrap()
                 .pop()
                 .unwrap()
@@ -585,20 +570,21 @@ fn verifies_presentations_using_both_trust_paths() {
     let response = presentation(&intermediate, Some(reference_fields(ID, None)), true, now);
     let leaf = TestCertificate::ec("list signer", false, Some(&intermediate));
     let default_list = Client::new(es256_token(&leaf, leaf.der(), claims(now + 60, &[ID])));
-    let result = default_list.verify(response.clone(), now, &trust).unwrap();
+    let result = verify(response, now, Some(&trust)).unwrap();
+    let reference = result[0].identifier_list.as_ref().unwrap();
+    assert_eq!(result[0].status.as_ref().unwrap().idx(), 11);
+    assert_eq!(reference.reference().id(), ID);
     assert_eq!(
-        result[0].identifier_list_status,
+        tokio_test::block_on(reference.evaluate(&default_list, now)).unwrap(),
         IdentifierListStatus::Revoked
     );
-    assert_eq!(result[0].claims.status.as_ref().unwrap().idx(), 11);
-    assert_eq!(result[0].identifier_list.as_ref().unwrap().id(), ID);
     assert_eq!(default_list.calls.load(Ordering::Relaxed), 1);
 
     for ca in [&unrelated, &root] {
         let leaf = TestCertificate::ec("unauthorized list signer", false, Some(ca));
         let list = Client::new(es256_token(&leaf, leaf.der(), claims(now + 60, &[])));
         assert_eq!(
-            list.verify(response.clone(), now, &trust)
+            tokio_test::block_on(reference.evaluate(&list, now))
                 .unwrap_err()
                 .error,
             MdocError::IdentifierList,
@@ -622,36 +608,165 @@ fn verifies_presentations_using_both_trust_paths() {
         false,
         now,
     );
-    let result = delegated_list
-        .verify(explicit.clone(), now, &trust)
-        .unwrap();
-    assert_eq!(
-        result[0].identifier_list_status,
-        IdentifierListStatus::NotRevoked
-    );
-    assert!(result[0].claims.status.is_none());
+    for trust in [Some(&trust), None] {
+        let result = verify(explicit.clone(), now, trust).unwrap();
+        let reference = result[0].identifier_list.as_ref().unwrap();
+        assert!(result[0].status.is_none());
+        assert_eq!(
+            tokio_test::block_on(reference.evaluate(&delegated_list, now)).unwrap(),
+            IdentifierListStatus::NotRevoked
+        );
+        assert_eq!(
+            tokio_test::block_on(reference.evaluate(&default_list, now))
+                .unwrap_err()
+                .error,
+            MdocError::IdentifierList
+        );
+    }
+}
 
+#[test]
+fn trust_all_enforces_the_supplied_document_issuer() {
+    let now = now();
+    let root = TestCertificate::ec("root", true, None);
+    let issuer = TestCertificate::ec("issuer", true, Some(&root));
+    let response = presentation(&issuer, Some(reference_fields(ID, None)), false, now);
+    let result = verify(response, now, None).unwrap();
+    let reference = result[0].identifier_list.as_ref().unwrap();
+    let signer = TestCertificate::ec("list signer", false, Some(&issuer));
+    let client = Client::new(es256_token(&signer, signer.der(), claims(now + 60, &[ID])));
     assert_eq!(
-        default_list
-            .verify(explicit, now, &trust)
-            .unwrap_err()
-            .error,
-        MdocError::IdentifierList
+        tokio_test::block_on(reference.evaluate(&client, now)).unwrap(),
+        IdentifierListStatus::Revoked
+    );
+
+    let other = TestCertificate::ec("other signer", false, Some(&root));
+    let cached =
+        ParsedIdentifierListToken::parse(&es256_token(&other, other.der(), claims(now + 60, &[])))
+            .unwrap();
+    assert!(cached.verify_with_certificate(reference, now).is_err());
+}
+
+#[test]
+fn trust_all_checks_the_token_even_when_the_document_only_supplies_a_leaf() {
+    let now = now();
+    // X5Chain omits the self-signed root when serializing the document.
+    let root = TestCertificate::ec("root", true, None);
+    let response = presentation(&root, Some(reference_fields(ID, None)), false, now);
+    let result = verify(response.clone(), now, None).unwrap();
+    let reference = result[0].identifier_list.as_ref().unwrap();
+    let other_ca = TestCertificate::ec("other CA", true, None);
+    let signer = TestCertificate::ec("list signer", false, Some(&other_ca));
+    let client = Client::new(es256_token(&signer, signer.der(), claims(now + 60, &[ID])));
+    assert_eq!(
+        tokio_test::block_on(reference.evaluate(&client, now)).unwrap(),
+        IdentifierListStatus::Revoked
+    );
+
+    let cached = ParsedIdentifierListToken::parse(&client.bytes).unwrap();
+    // With configured trust, the same leaf resolves to the trusted root.
+    let trust = X509Trust::new(vec![root.cert.clone()]);
+    let trusted = verify(response.clone(), now, Some(&trust)).unwrap();
+    let bound = trusted[0].identifier_list.as_ref().unwrap();
+    assert!(cached.verify_with_certificate(bound, now).is_err());
+
+    // A root supplied on the wire must also be enforced under trust_all.
+    let mut documents = response.into_documents().unwrap();
+    let auth = &mut documents[0].issuer_signed.issuer_auth.0;
+    let (_, chain) = auth
+        .unprotected
+        .rest
+        .iter_mut()
+        .find(|(k, _)| *k == Label::Int(33))
+        .unwrap();
+    *chain = Value::Array(vec![chain.clone(), root.der()]);
+    let result = verify(DeviceResponse::new(documents), now, None).unwrap();
+    let bound = result[0].identifier_list.as_ref().unwrap();
+    assert!(cached.verify_with_certificate(bound, now).is_err());
+}
+
+#[test]
+fn trust_all_rejects_bad_signatures_chains_and_claims_without_a_trust_point() {
+    let now = now();
+    let root = TestCertificate::ec("root", true, None);
+    let response = presentation(&root, Some(reference_fields(ID, None)), false, now);
+    let result = verify(response, now, None).unwrap();
+    let reference = result[0].identifier_list.as_ref().unwrap();
+    let signer = TestCertificate::ec("list signer", false, Some(&root));
+    let other = TestCertificate::ec("other", true, None);
+    let valid = claims(now + 60, &[]);
+    let mut tampered = signed_token(&signer, signer.der(), valid.clone(), true);
+    tampered.signature[0] ^= 1;
+    let mut wrong_uri = valid.clone();
+    wrong_uri[0].1 = "https://example.com/other".into();
+    let mut wrong_audience = valid.clone();
+    wrong_audience.push((3.into(), "other".into()));
+
+    for bytes in [
+        token_bytes(tampered),
+        es256_token(
+            &signer,
+            Value::Array(vec![signer.der(), other.der()]),
+            valid.clone(),
+        ),
+        es256_token(&signer, signer.der(), wrong_uri),
+        es256_token(&signer, signer.der(), wrong_audience),
+        es256_token(&signer, signer.der(), claims(now, &[])),
+    ] {
+        let client = Client::new(bytes);
+        assert!(tokio_test::block_on(reference.evaluate(&client, now)).is_err());
+    }
+    let cached =
+        ParsedIdentifierListToken::parse(&es256_token(&signer, signer.der(), valid)).unwrap();
+    assert_eq!(
+        cached.verify_with_certificate(reference, now).unwrap(),
+        IdentifierListStatus::NotRevoked
     );
 }
 
 #[test]
-fn verifies_mdoc_before_any_fetch() {
+fn authenticated_document_without_a_trust_point_never_uses_signature_only() {
+    // A directly trusted self-signed document signer has no separate issuer.
+    let fields = reference_fields(ID, None).deserialized().unwrap();
+    let reference = IdentifierList::new(fields, None, true, "client").unwrap();
+    let signer = TestCertificate::ec("list signer", false, None);
+    let client = Client::new(es256_token(&signer, signer.der(), claims(200, &[ID])));
+    let err = tokio_test::block_on(reference.evaluate(&client, 150)).unwrap_err();
+    assert_eq!(err.error, MdocError::IdentifierList);
+    assert_eq!(client.calls.load(Ordering::Relaxed), 0);
+    let cached = ParsedIdentifierListToken::parse(&client.bytes).unwrap();
+    assert!(cached.verify_with_certificate(&reference, 150).is_err());
+}
+
+#[test]
+fn rejects_invalid_explicit_trust_point_instead_of_using_the_issuer() {
+    let now = now();
+    let root = TestCertificate::ec("root", true, None);
+    let intermediate = TestCertificate::ec("document intermediate", true, Some(&root));
+    let trust = X509Trust::new(vec![root.cert.clone()]);
+    let mut fields = reference_fields(ID, None);
+    fields
+        .as_map_mut()
+        .unwrap()
+        .push(("certificate".into(), Value::Bytes(vec![])));
+    let response = presentation(&intermediate, Some(fields), false, now);
+
+    for trust in [Some(&trust), None] {
+        let err = verify(response.clone(), now, trust).unwrap_err();
+        assert_eq!(err.error, MdocError::IdentifierList);
+    }
+}
+
+#[test]
+fn rejects_presentations_with_untrusted_or_invalid_documents() {
     let now = now();
     let root = TestCertificate::ec("root", true, None);
     let intermediate = TestCertificate::ec("document intermediate", true, Some(&root));
     let response = presentation(&intermediate, Some(reference_fields(ID, None)), false, now);
-    let client = Client::default();
     let untrusted = X509Trust::new(vec![]);
     let trusted = X509Trust::new(vec![root.cert.clone()]);
     assert_eq!(
-        client
-            .verify(response.clone(), now, &untrusted)
+        verify(response.clone(), now, Some(&untrusted))
             .unwrap_err()
             .error,
         MdocError::X5Chain
@@ -662,39 +777,31 @@ fn verifies_mdoc_before_any_fetch() {
     bad_document.issuer_signed.issuer_auth.0.signature[0] ^= 1;
     documents.push(bad_document);
     assert_eq!(
-        client
-            .verify(DeviceResponse::new(documents), now, &trusted)
+        verify(DeviceResponse::new(documents), now, Some(&trusted))
             .unwrap_err()
             .error,
         MdocError::InvalidSignature
     );
-    let malformed = Value::Map(vec![
+}
+
+#[test]
+fn rejects_malformed_identifier_list_references_during_mso_deserialization() {
+    let now = now();
+    let root = TestCertificate::ec("root", true, None);
+    let intermediate = TestCertificate::ec("document intermediate", true, Some(&root));
+    let trust = X509Trust::new(vec![root.cert.clone()]);
+    let text_id = Value::Map(vec![
         ("id".into(), "legacy-text-id".into()),
         ("uri".into(), URI.into()),
     ]);
-    let response = presentation(&intermediate, Some(malformed), true, now);
-    assert_eq!(
-        client
-            .verify(response.clone(), now, &trusted)
-            .unwrap_err()
-            .error,
-        MdocError::IdentifierList
-    );
-    let claims = verifier()
-        .verify(response, now, None, Some(&trusted), |_| {
-            Some(&Es256Verifier)
-        })
-        .unwrap();
-    assert_eq!(claims[0].status.as_ref().unwrap().idx(), 11);
 
-    let response = presentation(&intermediate, None, false, now);
-    let result = client.verify(response, now, &trusted).unwrap();
-    assert_eq!(
-        result[0].identifier_list_status,
-        IdentifierListStatus::NoIdentifierList
-    );
-    assert!(result[0].identifier_list.is_none());
-    assert_eq!(client.calls.load(Ordering::Relaxed), 0);
+    for malformed in [text_id, Value::Null] {
+        let response = presentation(&intermediate, Some(malformed), true, now);
+        for trust in [None, Some(&trust)] {
+            let err = verify(response.clone(), now, trust).unwrap_err();
+            assert_eq!(err.error, MdocError::IssuerAuth);
+        }
+    }
 }
 
 #[test]

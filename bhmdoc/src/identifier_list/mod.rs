@@ -24,12 +24,11 @@
 //! The ISO draft builds on the CWT format and validation rules of
 //! [Token Status List draft -12].
 //!
-//! Use [`Verifier::verify_identifier_list_references`][crate::Verifier::verify_identifier_list_references]
-//! to authenticate a presentation and obtain its list references. Fetch a token with
-//! [`VerifiedIdentifierListReference::fetch`] or parse one from your cache with
-//! [`ParsedIdentifierListToken::parse`], then verify it for the authenticated reference.
-//! [`Verifier::verify_with_identifier_lists`][crate::Verifier::verify_with_identifier_lists]
-//! performs the complete check in one call.
+//! [`Verifier::verify`][crate::Verifier::verify] returns the optional reference in
+//! [`VerifiedClaims::identifier_list`][crate::verifier::VerifiedClaims::identifier_list].
+//! Call [`IdentifierList::evaluate`] to fetch and verify the list.
+//! To reuse a cached token, call
+//! [`ParsedIdentifierListToken::verify_with_certificate`] for each reference.
 //!
 //! [ISO catalogue]: https://www.iso.org/standard/91081.html
 //! [Token Status List draft -12]: https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-12.html
@@ -86,44 +85,62 @@ impl IdentifierListReference {
     }
 }
 
-/// An identifier-list reference from a verified mdoc presentation.
+/// An MSO reference with the verifier's client ID and any available list trust point.
 ///
-/// Under ISO/IEC DIS 18013-5:2026 §12.3.6.2, the trust point is the certificate
-/// carried in the MSO reference or, when absent, the CA that signed the mdoc
-/// issuer's certificate. The reference also carries the verifier's client ID.
-#[derive(Clone, Debug)]
-pub struct VerifiedIdentifierListReference {
+/// ISO/IEC DIS 18013-5:2026 §12.3.6.2 uses the certificate in the signed MSO
+/// or, if absent, the CA that issued the document signer's certificate.
+///
+/// With issuer trust disabled, the supplied document chain can still establish
+/// a signing relationship. If neither certificate is available, only the
+/// list's own certificate chain, signature and claims can be checked. An
+/// unrelated signer could then produce a list that passes these checks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IdentifierList {
     reference: IdentifierListReference,
-    trust_point: X509,
+    trust_point: Option<X509>,
+    issuer_authenticated: bool,
     audience: String,
 }
 
-impl VerifiedIdentifierListReference {
+impl IdentifierList {
     pub(crate) fn new(
         reference: IdentifierListReference,
         issuer: Option<X509>,
+        issuer_authenticated: bool,
         audience: &str,
     ) -> Result<Self> {
-        let trust_point = match reference.certificate() {
-            Some(der) => token::parse_certificate(der)?,
-            None => issuer.ok_or_else(|| {
-                bherror::Error::root(MdocError::IdentifierList)
-                    .ctx("No issuing CA on the validated document signer path")
-            })?,
-        };
+        let trust_point = reference
+            .certificate()
+            .map(token::parse_certificate)
+            .transpose()?
+            .or(issuer);
         Ok(Self {
             reference,
             trust_point,
+            issuer_authenticated,
             audience: audience.to_owned(),
         })
     }
 
-    /// Returns the reference from the authenticated MSO.
+    fn trust_point(&self) -> Result<Option<&X509>> {
+        // A directly trusted self-signed leaf also lacks an issuer. Never
+        // downgrade that case to signature-only verification.
+        if self.issuer_authenticated && self.trust_point.is_none() {
+            return Err(bherror::Error::root(MdocError::IdentifierList)
+                .ctx("Neither an MSO certificate nor a verified issuing CA is available"));
+        }
+        Ok(self.trust_point.as_ref())
+    }
+
+    /// Returns the reference from the signed MSO.
     pub fn reference(&self) -> &IdentifierListReference {
         &self.reference
     }
 
-    /// Fetches and parses a list token from the URI in the authenticated MSO.
+    /// Fetches and parses a list token from the URI in the signed MSO.
+    ///
+    /// The client must enforce its URI policy before fetching, particularly
+    /// when the issuer has not been authenticated.
     ///
     /// The URI and list format are defined in ISO/IEC DIS 18013-5:2026 §12.3.6.4.
     /// Call [`ParsedIdentifierListToken::verify_with_certificate`] to check revocation.
@@ -138,12 +155,15 @@ impl VerifiedIdentifierListReference {
     /// Fetches and verifies the list, then returns the credential's revocation status.
     ///
     /// ISO/IEC DIS 18013-5:2026 §12.3.6.4 defines revocation by identifier membership.
-    /// Supply the current Unix time in seconds.
+    /// Supply the current Unix time in seconds. With issuer trust enabled,
+    /// a missing trust point fails before any network request. With trust
+    /// disabled, the result can come from an unauthenticated list signer.
     pub async fn evaluate(
         &self,
         client: &impl IdentifierListClient,
         current_time: u64,
     ) -> Result<IdentifierListStatus> {
+        self.trust_point()?;
         self.fetch(client)
             .await?
             .verify_with_certificate(self, current_time)
@@ -153,16 +173,14 @@ impl VerifiedIdentifierListReference {
 /// Revocation status from an identifier-list check.
 ///
 /// ISO/IEC DIS 18013-5:2026 §12.3.6.4 defines the result of looking up an identifier
-/// in a verified list. [`Self::NoIdentifierList`] represents an absent reference
-/// under §12.3.6.1.
+/// in a list. With issuer trust disabled, this result can come from an
+/// unauthenticated signer. See [`IdentifierList`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IdentifierListStatus {
-    /// A verified list contains the identifier.
+    /// The checked list contains the identifier.
     Revoked,
-    /// The identifier is absent from the verified list.
+    /// The identifier is absent from the checked list.
     NotRevoked,
-    /// The MSO has no identifier-list reference.
-    NoIdentifierList,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

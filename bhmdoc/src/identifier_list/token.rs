@@ -35,7 +35,7 @@ use openssl::{
     x509::{X509VerifyResult, X509},
 };
 
-use super::{IdentifierListStatus, VerifiedIdentifierListReference, IDENTIFIER_LIST_MEDIA_TYPE};
+use super::{IdentifierList, IdentifierListStatus, IDENTIFIER_LIST_MEDIA_TYPE};
 use crate::{MdocError, Result};
 
 // RFC 8392 §6 assigns the outer CWT tag.
@@ -61,7 +61,7 @@ const TTL: CborLabel = CborLabel::Int(65534);
 /// ISO/IEC DIS 18013-5:2026 §12.3.6.3 defines the signed CWT requirements.
 /// Section 12.3.6.4 defines the `IdentifierList` claim.
 ///
-/// Verify it against an authenticated mdoc reference before relying on its contents.
+/// Verify it against the mdoc reference before relying on its contents.
 pub struct ParsedIdentifierListToken {
     token: CoseSign1,
     chain: Value,
@@ -132,7 +132,10 @@ impl ParsedIdentifierListToken {
         self.claims.timing
     }
 
-    /// Verifies the token for a previously authenticated mdoc and checks its revocation status.
+    /// Verifies the token signature and claims and checks revocation.
+    /// The signer is checked against the certificate selected by [`IdentifierList`]
+    /// when available. Without issuer trust and without such a certificate,
+    /// the signing key comes solely from the token's protected `x5chain`.
     ///
     /// ISO/IEC DIS 18013-5:2026 §12.3.6.2 defines the trust point for the protected
     /// certificate chain. Sections 12.3.6.3 and 12.3.6.4 define the signed token
@@ -150,10 +153,10 @@ impl ParsedIdentifierListToken {
     /// [tsl-validation]: https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-12.html#section-8.3
     pub fn verify_with_certificate(
         &self,
-        reference: &VerifiedIdentifierListReference,
+        reference: &IdentifierList,
         current_time: u64,
     ) -> Result<IdentifierListStatus> {
-        let chain = parse_chain(&self.chain, &reference.trust_point)?;
+        let chain = parse_chain(&self.chain, reference.trust_point()?)?;
         check_signing_usage(chain.leaf_certificate())?;
         let key = chain
             .leaf_certificate_key()
@@ -285,7 +288,7 @@ pub(super) fn parse_certificate(bytes: &[u8]) -> Result<X509> {
     Ok(certificate)
 }
 
-fn parse_chain(value: &Value, trust_point: &X509) -> Result<bhx5chain::X5Chain> {
+fn parse_chain(value: &Value, trust_point: Option<&X509>) -> Result<bhx5chain::X5Chain> {
     // x5chain carries one DER certificate or a leaf-first array. RFC 9360 §2.
     // https://www.rfc-editor.org/rfc/rfc9360.html#section-2
     let certificates = match value {
@@ -300,6 +303,13 @@ fn parse_chain(value: &Value, trust_point: &X509) -> Result<bhx5chain::X5Chain> 
             })
             .collect::<Result<Vec<_>>>()?,
         _ => return Err(invalid("Invalid x5chain encoding")),
+    };
+
+    // Only possible with issuer trust disabled. X5Chain still checks the
+    // signatures between supplied certificates. A failed check against an
+    // available trust point must never fall back to this path.
+    let Some(trust_point) = trust_point else {
+        return bhx5chain::X5Chain::new(certificates).with_err(|| MdocError::IdentifierList);
     };
 
     // ISO/IEC DIS 18013-5:2026 §12.3.6.2 requires the trust point to sign the last
@@ -439,7 +449,7 @@ impl Claims {
         })
     }
 
-    fn verify(&self, reference: &VerifiedIdentifierListReference, now: u64) -> Result<()> {
+    fn verify(&self, reference: &IdentifierList, now: u64) -> Result<()> {
         if self.subject != reference.reference().uri().as_str() {
             return Err(invalid("CWT subject must equal the URI in the MSO"));
         }

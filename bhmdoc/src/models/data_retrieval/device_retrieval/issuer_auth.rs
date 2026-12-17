@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 
-use bh_jws_utils::{public_jwk_from_x5chain_leaf, SignatureVerifier, SigningAlgorithm};
+use bh_jws_utils::{public_jwk_from_x5chain_leaf, JwkPublic, SignatureVerifier, SigningAlgorithm};
 use bh_status_list::{StatusClaim, UriBuf};
 use bherror::traits::{
     ErrorContext as _, ForeignBoxed as _, ForeignError as _, PropagateError as _,
@@ -153,8 +153,12 @@ impl IssuerAuth {
 
     /// Verifies the issuer's signature of the [`IssuerAuth`].
     ///
-    /// If [`X509Trust`] is provided, the Issuer's authenticity is verified as
-    /// well.
+    /// With `trust`, this also validates the certificate chain and returns
+    /// `Some(issuer)`, where `issuer` is the leaf certificate's immediate issuer
+    /// in the validated path. A directly trusted self-signed leaf yields `None`.
+    ///
+    /// Without `trust`, this returns the immediate issuer supplied in `x5chain`,
+    /// if present. Its key signed the leaf, but its identity is unauthenticated.
     ///
     /// The required information is extracted from the unprotected and protected
     /// header of the underlying `COSE_Sign1` structure.
@@ -168,16 +172,7 @@ impl IssuerAuth {
             .ok_or_else(|| bherror::Error::root(MdocError::MissingSigningAlgorithm))
             .ctx(|| "issuer authentication")?;
 
-        let chain = self.x5chain(None)?;
-        let issuer = match trust {
-            Some(trust) => chain
-                .verified_issuer(trust)
-                .with_err(|| MdocError::X5Chain)
-                .ctx(|| "x5chain not valid against trusted root certificates")?,
-            None => None,
-        };
-        let jwk = public_jwk_from_x5chain_leaf(&chain, &alg, Some(DEFAULT_ISSUER_KID))
-            .with_err(|| MdocError::InvalidPublicKey)?;
+        let (jwk, issuer) = self.public_jwk_and_issuer(&alg, trust)?;
 
         let signature_verifier = get_signature_verifier(alg)
             .ok_or_else(|| bherror::Error::root(MdocError::MissingSignatureVerifier(alg)))?;
@@ -196,6 +191,20 @@ impl IssuerAuth {
             Ok(())
         })?;
         Ok(issuer)
+    }
+
+    /// Extracts the leaf's public key and its immediate issuer, if available.
+    /// Only a supplied `trust` authenticates the issuer.
+    fn public_jwk_and_issuer(
+        &self,
+        alg: &SigningAlgorithm,
+        trust: Option<&X509Trust>,
+    ) -> Result<(JwkPublic, Option<X509>)> {
+        let (chain, issuer) = self.x5chain_and_issuer(trust)?;
+        let jwk = public_jwk_from_x5chain_leaf(&chain, alg, Some(DEFAULT_ISSUER_KID))
+            .with_err(|| MdocError::InvalidPublicKey)?;
+
+        Ok((jwk, issuer))
     }
 
     /// Validates the claims of the underlying [`MobileSecurityObject`].
@@ -247,16 +256,7 @@ impl IssuerAuth {
     ///
     /// ISO/IEC DIS 18013-5:2026 §12.3.6.4 defines this `IdentifierListInfo` structure.
     pub fn identifier_list(&self) -> Result<Option<IdentifierListReference>> {
-        self.mso()?
-            .status
-            .and_then(|status| status.identifier_list)
-            .map(|reference| {
-                reference
-                    .deserialized()
-                    .foreign_err(|| MdocError::IdentifierList)
-                    .ctx(|| "Invalid identifier-list reference in the MSO")
-            })
-            .transpose()
+        Ok(self.mso()?.status.and_then(|status| status.identifier_list))
     }
 
     /// Return the [`MobileSecurityObject`] from the payload of the underlying
@@ -300,6 +300,10 @@ impl IssuerAuth {
     /// If [`X509Trust`] is provided, the Issuer's authenticity is verified as
     /// well.
     pub fn x5chain(&self, trust: Option<&X509Trust>) -> Result<X5Chain> {
+        self.x5chain_and_issuer(trust).map(|(chain, _)| chain)
+    }
+
+    fn x5chain_and_issuer(&self, trust: Option<&X509Trust>) -> Result<(X5Chain, Option<X509>)> {
         let x5chain = self
             .0
             .unprotected
@@ -308,18 +312,15 @@ impl IssuerAuth {
             .find_map(|(l, v)| (l == &Label::Int(HeaderParameter::X5Chain.to_i64())).then_some(v))
             .ok_or_else(|| bherror::Error::root(MdocError::X5Chain).ctx("missing `x5chain`"))?;
 
-        let x5chain = cbor_value_to_x5chain(x5chain.clone())?;
-
-        // If trusted root certificates (`trust`) are present, verify the X.509
-        // chain against them.
-        if let Some(trust) = trust {
-            x5chain
-                .verify_against_trusted_roots(trust)
+        let (chain, supplied_issuer) = cbor_value_to_x5chain(x5chain)?;
+        let issuer = match trust {
+            Some(trust) => chain
+                .verified_issuer(trust)
                 .with_err(|| MdocError::X5Chain)
-                .ctx(|| "x5chain not valid against trusted root certificates")?;
-        }
-
-        Ok(x5chain)
+                .ctx(|| "x5chain not valid against trusted root certificates")?,
+            None => supplied_issuer,
+        };
+        Ok((chain, issuer))
     }
 }
 
@@ -351,34 +352,30 @@ fn x5chain_to_cbor_value(x5chain: X5Chain) -> Result<ciborium::Value> {
     })
 }
 
-/// Converts the [`ciborium::Value`] to the [`X5Chain`].
-///
-/// If the [`ciborium::Value`] contains [`Bytes`][ciborium::Value::Bytes], they
-/// are representing a single certificate. If it contains
-/// [`Array`][ciborium::Value::Array] of [`Bytes`][ciborium::Value::Bytes], it
-/// represents the chain of certificates. Otherwise, [`MdocError::X5Chain`] is
-/// returned.
-fn cbor_value_to_x5chain(value: ciborium::Value) -> Result<X5Chain> {
-    let chain = match value {
-        ciborium::Value::Bytes(bytes) => vec![bytes],
-        ciborium::Value::Array(arr) => arr
-            .into_iter()
-            .map(ciborium::Value::into_bytes)
-            .collect::<std::result::Result<_, _>>()
-            // `map_err` must be used because underlying error is not `StdErr`
-            .map_err(|_| {
-                bherror::Error::root(MdocError::X5Chain).ctx("`x5chain` must only contain bytes")
-            })?,
-        _ => {
-            return Err(
-                bherror::Error::root(MdocError::X5Chain).ctx("`x5chain` must only contain bytes")
-            )
-        }
+/// Decodes the leaf-first chain and retains the supplied issuer, if present.
+fn cbor_value_to_x5chain(value: &ciborium::Value) -> Result<(X5Chain, Option<X509>)> {
+    let entries = match value {
+        ciborium::Value::Bytes(_) => std::slice::from_ref(value),
+        ciborium::Value::Array(entries) => entries.as_slice(),
+        _ => return Err(bherror::Error::root(MdocError::X5Chain).ctx("invalid `x5chain`")),
     };
+    let certificates = entries
+        .iter()
+        .map(|entry| {
+            let bytes = entry.as_bytes().ok_or_else(|| {
+                bherror::Error::root(MdocError::X5Chain).ctx("`x5chain` must only contain bytes")
+            })?;
+            X509::from_der(bytes).foreign_err(|| MdocError::X5Chain)
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-    X5Chain::from_raw_bytes(&chain)
+    // X5Chain::new checks adjacent signatures and removes a trailing self-signed
+    // root, which may itself be the immediate issuer.
+    let issuer = certificates.get(1).cloned();
+    let chain = X5Chain::new(certificates)
         .with_err(|| MdocError::X5Chain)
-        .ctx(|| "invalid `x5chain`")
+        .ctx(|| "invalid `x5chain`")?;
+    Ok((chain, issuer))
 }
 
 /// [`MobileSecurityObjectBytes`] as defined in the section `9.1.2.4` of the [ISO/IEC
@@ -427,8 +424,7 @@ struct MsoStatus {
     status_list: Option<StatusListReference>,
     #[serde(default, deserialize_with = "optional_claim")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    // Validate this extension only when the caller uses the identifier-list mechanism.
-    identifier_list: Option<ciborium::Value>,
+    identifier_list: Option<IdentifierListReference>,
 }
 
 /// The index and URI from the `StatusListInfo` referenced in ISO/IEC DIS 18013-5:2026 §12.3.6.5.
