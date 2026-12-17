@@ -8,6 +8,12 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-17
+
+### Changed
+
+- The `bh-status-list` dependency is bumped to version `0.5` (from `0.3`).
+
 ## [0.6.4] - 2026-11-17
 
 ### Added
@@ -124,7 +130,8 @@ the Issuer.
 - README.md describing the crate.
 - Initial version of the `bhmdoc` crate.
 
-[Unreleased]: <https://github.com/blockhousetech/eudi-rust-core/compare/bhmdoc/v0.6.4...HEAD>
+[Unreleased]: <https://github.com/blockhousetech/eudi-rust-core/compare/bhmdoc/v0.6.5...HEAD>
+[0.6.5]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhmdoc/v0.6.5>
 [0.6.4]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhmdoc/v0.6.4>
 [0.6.3]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhmdoc/v0.6.3>
 [0.6.2]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhmdoc/v0.6.2>
