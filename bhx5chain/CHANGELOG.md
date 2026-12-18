@@ -8,6 +8,14 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ## [Unreleased]
 
+### Added
+
+- `X5Chain::verified_issuer` validates the chain against trusted roots and
+  returns the leaf certificate's immediate issuer from the validated path.
+  A directly trusted self-signed leaf returns `None`.
+- `X5Chain::verify_against_trust_point` validates the chain up to a certificate
+  trusted by the caller, which can be an intermediate CA.
+
 ## [0.3.3] - 2026-10-06
 
 ### Added
