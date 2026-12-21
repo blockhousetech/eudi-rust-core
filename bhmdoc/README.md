@@ -25,20 +25,17 @@ for revocation, supply your own `IdentifierListClient` and call
 `reference.evaluate(&client, now).await?`. A successful check returns
 `IdentifierListStatus::Revoked` or `IdentifierListStatus::NotRevoked`.
 
-The certificate in the signed MSO takes precedence. If the MSO omits it,
-the verifier uses the document signer's immediate issuer. With configured
-trust, this issuer must come from the validated path. If neither certificate
-is available, `evaluate()` fails before fetching the list.
+The verifier always enforces an explicit identifier-list certificate in the
+signed MSO. If the MSO omits it, the behavior depends on issuer trust.
 
-With `trust: None`, the verifier checks the supplied document chain's
-signatures and uses the immediate issuer if supplied. If both certificates
-are absent, it checks the token signature using the list's own protected
-`x5chain` and still checks the URI, audience and validity period. A conflicting
-certificate always fails verification.
+- With configured trust, the verifier uses the document signer's immediate
+  issuer from the validated path. If that path has no issuer, `evaluate()`
+  fails before fetching the list.
+- With `trust: None`, the verifier ignores the document's issuing CA even if
+  the document includes it. It checks the token signature using the list's
+  own protected `x5chain` and checks the URI, audience and validity period.
+  **An unrelated signer can supply a list that passes these checks.**
 
-**Without issuer trust, an unrelated signer can supply a correctly signed
-list when the document provides no binding certificate.** The document's
-`x5chain` is unprotected and an intermediary can omit the issuer certificate.
 Only use this mode when unauthenticated results are acceptable. Enforce the
 client's URI policy before sending requests or following redirects.
 

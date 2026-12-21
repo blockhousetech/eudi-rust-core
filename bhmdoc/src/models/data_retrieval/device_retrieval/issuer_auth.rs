@@ -157,8 +157,7 @@ impl IssuerAuth {
     /// `Some(issuer)`, where `issuer` is the leaf certificate's immediate issuer
     /// in the validated path. A directly trusted self-signed leaf yields `None`.
     ///
-    /// Without `trust`, this returns the immediate issuer supplied in `x5chain`,
-    /// if present. Its key signed the leaf, but its identity is unauthenticated.
+    /// Without `trust`, this returns `None` even if `x5chain` contains the issuer.
     ///
     /// The required information is extracted from the unprotected and protected
     /// header of the underlying `COSE_Sign1` structure.
@@ -193,8 +192,7 @@ impl IssuerAuth {
         Ok(issuer)
     }
 
-    /// Extracts the leaf's public key and its immediate issuer, if available.
-    /// Only a supplied `trust` authenticates the issuer.
+    /// Extracts the leaf's public key and, when available, its verified issuer.
     fn public_jwk_and_issuer(
         &self,
         alg: &SigningAlgorithm,
@@ -312,13 +310,13 @@ impl IssuerAuth {
             .find_map(|(l, v)| (l == &Label::Int(HeaderParameter::X5Chain.to_i64())).then_some(v))
             .ok_or_else(|| bherror::Error::root(MdocError::X5Chain).ctx("missing `x5chain`"))?;
 
-        let (chain, supplied_issuer) = cbor_value_to_x5chain(x5chain)?;
+        let chain = cbor_value_to_x5chain(x5chain.clone())?;
         let issuer = match trust {
             Some(trust) => chain
                 .verified_issuer(trust)
                 .with_err(|| MdocError::X5Chain)
                 .ctx(|| "x5chain not valid against trusted root certificates")?,
-            None => supplied_issuer,
+            None => None,
         };
         Ok((chain, issuer))
     }
@@ -352,30 +350,34 @@ fn x5chain_to_cbor_value(x5chain: X5Chain) -> Result<ciborium::Value> {
     })
 }
 
-/// Decodes the leaf-first chain and retains the supplied issuer, if present.
-fn cbor_value_to_x5chain(value: &ciborium::Value) -> Result<(X5Chain, Option<X509>)> {
-    let entries = match value {
-        ciborium::Value::Bytes(_) => std::slice::from_ref(value),
-        ciborium::Value::Array(entries) => entries.as_slice(),
-        _ => return Err(bherror::Error::root(MdocError::X5Chain).ctx("invalid `x5chain`")),
-    };
-    let certificates = entries
-        .iter()
-        .map(|entry| {
-            let bytes = entry.as_bytes().ok_or_else(|| {
+/// Converts the [`ciborium::Value`] to the [`X5Chain`].
+///
+/// If the [`ciborium::Value`] contains [`Bytes`][ciborium::Value::Bytes], they
+/// are representing a single certificate. If it contains
+/// [`Array`][ciborium::Value::Array] of [`Bytes`][ciborium::Value::Bytes], it
+/// represents the chain of certificates. Otherwise, [`MdocError::X5Chain`] is
+/// returned.
+fn cbor_value_to_x5chain(value: ciborium::Value) -> Result<X5Chain> {
+    let chain = match value {
+        ciborium::Value::Bytes(bytes) => vec![bytes],
+        ciborium::Value::Array(arr) => arr
+            .into_iter()
+            .map(ciborium::Value::into_bytes)
+            .collect::<std::result::Result<_, _>>()
+            // `map_err` must be used because underlying error is not `StdErr`
+            .map_err(|_| {
                 bherror::Error::root(MdocError::X5Chain).ctx("`x5chain` must only contain bytes")
-            })?;
-            X509::from_der(bytes).foreign_err(|| MdocError::X5Chain)
-        })
-        .collect::<Result<Vec<_>>>()?;
+            })?,
+        _ => {
+            return Err(
+                bherror::Error::root(MdocError::X5Chain).ctx("`x5chain` must only contain bytes")
+            )
+        }
+    };
 
-    // X5Chain::new checks adjacent signatures and removes a trailing self-signed
-    // root, which may itself be the immediate issuer.
-    let issuer = certificates.get(1).cloned();
-    let chain = X5Chain::new(certificates)
+    X5Chain::from_raw_bytes(&chain)
         .with_err(|| MdocError::X5Chain)
-        .ctx(|| "invalid `x5chain`")?;
-    Ok((chain, issuer))
+        .ctx(|| "invalid `x5chain`")
 }
 
 /// [`MobileSecurityObjectBytes`] as defined in the section `9.1.2.4` of the [ISO/IEC

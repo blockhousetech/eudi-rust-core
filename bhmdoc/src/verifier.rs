@@ -97,9 +97,9 @@ impl Verifier {
     ///
     /// This method does not fetch lists or check revocation. Call
     /// [`IdentifierList::evaluate`] on a returned reference to check revocation.
-    /// Without `trust`, evaluation checks the list signature and any available
-    /// issuer relationship, but cannot establish the authenticity of the issuer.
-    /// See [`IdentifierList`] for the behavior when no issuer certificate is available.
+    /// Without `trust`, evaluation still checks the list signature and claims.
+    /// Only an explicit certificate in the signed MSO binds the list signer
+    /// to the document in this mode. See [`IdentifierList`].
     ///
     /// # Error
     ///

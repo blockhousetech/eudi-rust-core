@@ -626,12 +626,12 @@ fn verifies_presentations_using_both_trust_paths() {
 }
 
 #[test]
-fn trust_all_enforces_the_supplied_document_issuer() {
+fn only_configured_trust_binds_the_list_to_the_document_issuer() {
     let now = now();
     let root = TestCertificate::ec("root", true, None);
     let issuer = TestCertificate::ec("issuer", true, Some(&root));
     let response = presentation(&issuer, Some(reference_fields(ID, None)), false, now);
-    let result = verify(response, now, None).unwrap();
+    let result = verify(response.clone(), now, None).unwrap();
     let reference = result[0].identifier_list.as_ref().unwrap();
     let signer = TestCertificate::ec("list signer", false, Some(&issuer));
     let client = Client::new(es256_token(&signer, signer.der(), claims(now + 60, &[ID])));
@@ -644,7 +644,15 @@ fn trust_all_enforces_the_supplied_document_issuer() {
     let cached =
         ParsedIdentifierListToken::parse(&es256_token(&other, other.der(), claims(now + 60, &[])))
             .unwrap();
-    assert!(cached.verify_with_certificate(reference, now).is_err());
+    assert_eq!(
+        cached.verify_with_certificate(reference, now).unwrap(),
+        IdentifierListStatus::NotRevoked
+    );
+
+    let trust = X509Trust::new(vec![root.cert.clone()]);
+    let trusted = verify(response, now, Some(&trust)).unwrap();
+    let bound = trusted[0].identifier_list.as_ref().unwrap();
+    assert!(cached.verify_with_certificate(bound, now).is_err());
 }
 
 #[test]
@@ -670,7 +678,7 @@ fn trust_all_checks_the_token_even_when_the_document_only_supplies_a_leaf() {
     let bound = trusted[0].identifier_list.as_ref().unwrap();
     assert!(cached.verify_with_certificate(bound, now).is_err());
 
-    // A root supplied on the wire must also be enforced under trust_all.
+    // Adding the root to the unprotected x5chain must not change trust_all behavior.
     let mut documents = response.into_documents().unwrap();
     let auth = &mut documents[0].issuer_signed.issuer_auth.0;
     let (_, chain) = auth
@@ -681,8 +689,11 @@ fn trust_all_checks_the_token_even_when_the_document_only_supplies_a_leaf() {
         .unwrap();
     *chain = Value::Array(vec![chain.clone(), root.der()]);
     let result = verify(DeviceResponse::new(documents), now, None).unwrap();
-    let bound = result[0].identifier_list.as_ref().unwrap();
-    assert!(cached.verify_with_certificate(bound, now).is_err());
+    let reference = result[0].identifier_list.as_ref().unwrap();
+    assert_eq!(
+        cached.verify_with_certificate(reference, now).unwrap(),
+        IdentifierListStatus::Revoked
+    );
 }
 
 #[test]

@@ -90,10 +90,10 @@ impl IdentifierListReference {
 /// ISO/IEC DIS 18013-5:2026 §12.3.6.2 uses the certificate in the signed MSO
 /// or, if absent, the CA that issued the document signer's certificate.
 ///
-/// With issuer trust disabled, the supplied document chain can still establish
-/// a signing relationship. If neither certificate is available, only the
-/// list's own certificate chain, signature and claims can be checked. An
-/// unrelated signer could then produce a list that passes these checks.
+/// With issuer trust disabled, only an explicit certificate in the signed MSO
+/// binds the list signer to the document. Without it, the verifier checks the
+/// list's own certificate chain, signature and claims. An unrelated signer
+/// could then produce a list that passes these checks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IdentifierList {
     reference: IdentifierListReference,
