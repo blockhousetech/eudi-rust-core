@@ -8,6 +8,8 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
 ### Added
 
 - `VerifiedClaims::identifier_list` exposes the optional ISO/IEC DIS 18013-5:2026
@@ -143,7 +145,8 @@ the Issuer.
 - README.md describing the crate.
 - Initial version of the `bhmdoc` crate.
 
-[Unreleased]: <https://github.com/blockhousetech/eudi-rust-core/compare/bhmdoc/v0.6.5...HEAD>
+[Unreleased]: <https://github.com/blockhousetech/eudi-rust-core/compare/bhmdoc/v0.7.0...HEAD>
+[0.7.0]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhmdoc/v0.7.0>
 [0.6.5]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhmdoc/v0.6.5>
 [0.6.4]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhmdoc/v0.6.4>
 [0.6.3]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhmdoc/v0.6.3>
