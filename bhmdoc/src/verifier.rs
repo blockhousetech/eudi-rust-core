@@ -21,6 +21,7 @@ use bhx5chain::X509Trust;
 use rand::Rng;
 
 use crate::{
+    identifier_list::IdentifierList,
     models::{
         data_retrieval::{common::DocType, device_retrieval::response::Document, Claims},
         DeviceResponse,
@@ -49,6 +50,9 @@ pub struct VerifiedClaims {
     /// The pointer to the status of the credential within the corresponding
     /// status list.
     pub status: Option<StatusClaim>,
+
+    /// The MSO's optional identifier-list reference for a separate revocation check.
+    pub identifier_list: Option<IdentifierList>,
 }
 
 impl Verifier {
@@ -91,11 +95,16 @@ impl Verifier {
     /// the `jwk_public` argument **MUST BE** the [`Verifier`]'s public JWK used
     /// to encrypt the response. Otherwise, it **MUST BE** [`None`].
     ///
+    /// This method does not fetch lists or check revocation. Call
+    /// [`IdentifierList::evaluate`] on a returned reference to check revocation.
+    /// Without `trust`, evaluation still checks the list signature and claims.
+    /// Only an explicit certificate in the signed MSO binds the list signer
+    /// to the document in this mode. See [`IdentifierList`].
+    ///
     /// # Error
     ///
-    /// An error is returned if the provided [`DeviceResponse`] does not contain
-    /// any [`Document`]s or if there was an error during the verification
-    /// process.
+    /// Returns an error if the response contains no documents, verification
+    /// fails, or an explicit identifier-list certificate cannot be parsed.
     pub fn verify<'a>(
         self,
         device_response: DeviceResponse,
@@ -125,8 +134,7 @@ impl Verifier {
         &self.nonce
     }
 
-    /// Returns the data elements from the provided [`Document`], while
-    /// performing the necessary verifications.
+    /// Verifies a document and extracts its claims and revocation references.
     fn document_verify_into_claims<'a>(
         &self,
         document: Document,
@@ -135,7 +143,7 @@ impl Verifier {
         get_signature_verifier: impl Fn(SigningAlgorithm) -> Option<&'a dyn SignatureVerifier>,
         current_time: u64,
     ) -> Result<VerifiedClaims> {
-        document.verify(
+        let issuer = document.verify(
             &self.client_id,
             &self.response_uri,
             self.nonce(),
@@ -146,9 +154,17 @@ impl Verifier {
 
         document.validate(current_time)?;
 
+        let identifier_list = document
+            .identifier_list()?
+            .map(|reference| {
+                IdentifierList::new(reference, issuer, trust.is_some(), &self.client_id)
+            })
+            .transpose()?;
+
         Ok(VerifiedClaims {
             doc_type: document.doc_type().clone(),
             status: document.status()?,
+            identifier_list,
             claims: document.into_claims(),
         })
     }
@@ -183,6 +199,7 @@ mod tests {
                 HashMap::from([("lastName".into(), "Doe".into())]),
             )])),
             status: None,
+            identifier_list: None,
         }];
 
         let trust = issuer_x509_trust();
@@ -235,6 +252,7 @@ mod tests {
                 HashMap::from([("lastName".into(), "Doe".into())]),
             )])),
             status: None,
+            identifier_list: None,
         }];
 
         // every Issuer is trusted (`trust` not provided)
@@ -272,6 +290,7 @@ mod tests {
                 "https://example.com/status-list".parse().unwrap(),
                 74,
             )),
+            identifier_list: None,
         }];
 
         // every Issuer is trusted (`trust` not provided)
@@ -307,6 +326,7 @@ mod tests {
                 HashMap::from([("lastName".into(), "Doe".into())]),
             )])),
             status: None,
+            identifier_list: None,
         }];
 
         // every Issuer is trusted (`trust` not provided)

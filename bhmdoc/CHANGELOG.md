@@ -8,6 +8,19 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ## [Unreleased]
 
+### Added
+
+- `VerifiedClaims::identifier_list` exposes the optional ISO/IEC DIS 18013-5:2026
+  identifier-list reference. Callers can use `evaluate()` to fetch and verify
+  the list or check a cached CWT separately. Without issuer trust or an
+  explicit MSO certificate, verification checks the list's signature and
+  claims without authenticating the signer.
+
+### Changed
+
+- MSO deserialization now rejects malformed `identifier_list` references,
+  including text identifiers, even when revocation checking is disabled.
+
 ## [0.6.5] - 2026-12-17
 
 ### Changed
