@@ -8,6 +8,8 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-22
+
 ### Added
 
 - `X5Chain::verified_issuer` validates the chain against trusted roots and
@@ -81,7 +83,8 @@ Versioning](https://doc.rust-lang.org/cargo/reference/semver.html).
 - Initial version of the `bhx5chain` crate.
 
 
-[Unreleased]: <https://github.com/blockhousetech/eudi-rust-core/compare/bhx5chain/v0.3.3...HEAD>
+[Unreleased]: <https://github.com/blockhousetech/eudi-rust-core/compare/bhx5chain/v0.3.4...HEAD>
+[0.3.4]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhx5chain/v0.3.4>
 [0.3.3]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhx5chain/v0.3.3>
 [0.3.2]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhx5chain/v0.3.2>
 [0.3.1]: <https://github.com/blockhousetech/eudi-rust-core/releases/tag/bhx5chain/v0.3.1>
